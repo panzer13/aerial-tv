@@ -25,6 +25,15 @@ enum class UiSounds(val key: String) {
 }
 
 /** As the full app's Effects; in Lite, Full adds the focused tile's shadow and Lite drops every animation. */
+/** 24- or 12-hour time, or as the TV is set; the full app's ClockHours (issues #1324 #1044). */
+enum class ClockHours(val key: String) {
+    System("system"), H24("24"), H12("12");
+
+    companion object {
+        fun of(key: String?) = values().firstOrNull { it.key == key } ?: System
+    }
+}
+
 enum class Effects(val key: String) {
     Auto("auto"), Full("full"), Lite("lite");
 
@@ -41,17 +50,31 @@ object LiteSettings {
     private const val PREFS = "settings"
     private lateinit var prefs: SharedPreferences
 
-    var focusStyle = FocusStyle.HighContrast; private set
+    private var chosenFocusStyle = FocusStyle.HighContrast
+    /** As chosen; always the white frame in Elders mode (Kids), as in the full app. */
+    val focusStyle: FocusStyle get() = if (Kids.active && Kids.kind == KidsKind.Elders) FocusStyle.HighContrast else chosenFocusStyle
     var oneRowHome = true; private set
     var peekNextRow = true; private set
     /** Apps a row on Home and in folders, as the full app's: four, five or six. */
-    var homeColumns = 5; private set
+    private var chosenColumns = 5
+    /** As chosen; [Kids.COLUMNS] in Kids and Elders mode. */
+    val homeColumns: Int get() = if (Kids.active) Kids.COLUMNS else chosenColumns
     var homePlate = true; private set
-    var showAllNames = false; private set
+    private var chosenAllNames = false
+    /** As chosen; every name in Elders mode. */
+    val showAllNames: Boolean get() = chosenAllNames || (Kids.active && Kids.kind == KidsKind.Elders)
     var clockRight = false; private set
     var largeClock = false; private set
+    var clockHours = ClockHours.System; private set
+    /** No app menus on Home or in folders, as the full app's homeLocked (issues #717 #1013 #1106). */
+    var homeLocked = false; private set
+    /** How often "My Photos, in turn" moves on, in minutes; the full app's photoMinutes (#1314). */
+    var photoMinutes = DAY_MINUTES; private set
+    const val DAY_MINUTES = 1440
+    val PHOTO_MINUTES = listOf(DAY_MINUTES, 60, 15, 5, 1)
     var showWeather = true; private set
     var screensaverClock = true; private set
+    var screensaverCaption = true; private set
     var backStartsScreensaver = true; private set
     var uiSounds = UiSounds.Tv; private set
     var effects = Effects.Auto; private set
@@ -72,16 +95,20 @@ object LiteSettings {
     fun init(context: Context) {
         if (::prefs.isInitialized) return
         prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        focusStyle = FocusStyle.of(prefs.getString("focus_style", null))
+        chosenFocusStyle = FocusStyle.of(prefs.getString("focus_style", null))
         oneRowHome = prefs.getBoolean("one_row_home", true)
         peekNextRow = prefs.getBoolean("peek_next_row", true)
-        homeColumns = prefs.getInt("home_columns", 5).takeIf { it in HOME_COLUMNS } ?: 5
+        chosenColumns = prefs.getInt("home_columns", 5).takeIf { it in HOME_COLUMNS } ?: 5
         homePlate = prefs.getBoolean("home_plate", true)
-        showAllNames = prefs.getBoolean("show_all_names", false)
+        chosenAllNames = prefs.getBoolean("show_all_names", false)
         clockRight = prefs.getBoolean("clock_right", false)
         largeClock = prefs.getBoolean("large_clock", false)
+        clockHours = ClockHours.of(prefs.getString("clock_hours", null))
+        homeLocked = prefs.getBoolean("home_locked", false)
+        photoMinutes = prefs.getInt("photo_minutes", DAY_MINUTES).takeIf { it in PHOTO_MINUTES } ?: DAY_MINUTES
         showWeather = prefs.getBoolean("show_weather", true)
         screensaverClock = prefs.getBoolean("screensaver_clock", true)
+        screensaverCaption = prefs.getBoolean("screensaver_caption", true)
         backStartsScreensaver = prefs.getBoolean("back_starts_screensaver", true)
         // As the full app: the TV's own sounds where its key sound switch is on, else Aerial's.
         uiSounds = UiSounds.of(prefs.getString("ui_sounds_kind", null)) ?: if (
@@ -97,16 +124,20 @@ object LiteSettings {
 
     private fun put(block: SharedPreferences.Editor.() -> Unit) = prefs.edit(action = block)
 
-    fun chooseFocusStyle(v: FocusStyle) { focusStyle = v; put { putString("focus_style", v.key) } }
+    fun chooseFocusStyle(v: FocusStyle) { chosenFocusStyle = v; put { putString("focus_style", v.key) } }
     fun chooseOneRowHome(v: Boolean) { oneRowHome = v; put { putBoolean("one_row_home", v) } }
-    fun chooseHomeColumns(v: Int) { if (v in HOME_COLUMNS) { homeColumns = v; put { putInt("home_columns", v) } } }
+    fun chooseHomeColumns(v: Int) { if (v in HOME_COLUMNS) { chosenColumns = v; put { putInt("home_columns", v) } } }
     fun choosePeekNextRow(v: Boolean) { peekNextRow = v; put { putBoolean("peek_next_row", v) } }
     fun chooseHomePlate(v: Boolean) { homePlate = v; put { putBoolean("home_plate", v) } }
-    fun chooseShowAllNames(v: Boolean) { showAllNames = v; put { putBoolean("show_all_names", v) } }
+    fun chooseShowAllNames(v: Boolean) { chosenAllNames = v; put { putBoolean("show_all_names", v) } }
     fun chooseClockRight(v: Boolean) { clockRight = v; put { putBoolean("clock_right", v) } }
     fun chooseLargeClock(v: Boolean) { largeClock = v; put { putBoolean("large_clock", v) } }
+    fun choosePhotoMinutes(v: Int) { if (v in PHOTO_MINUTES) { photoMinutes = v; put { putInt("photo_minutes", v) } } }
+    fun chooseHomeLocked(v: Boolean) { homeLocked = v; put { putBoolean("home_locked", v) } }
+    fun chooseClockHours(v: ClockHours) { clockHours = v; put { putString("clock_hours", v.key) } }
     fun chooseShowWeather(v: Boolean) { showWeather = v; put { putBoolean("show_weather", v) } }
     fun chooseScreensaverClock(v: Boolean) { screensaverClock = v; put { putBoolean("screensaver_clock", v) } }
+    fun chooseScreensaverCaption(v: Boolean) { screensaverCaption = v; put { putBoolean("screensaver_caption", v) } }
     fun chooseBackStartsScreensaver(v: Boolean) { backStartsScreensaver = v; put { putBoolean("back_starts_screensaver", v) } }
     fun chooseUiSounds(v: UiSounds) { uiSounds = v; put { putString("ui_sounds_kind", v.key) } }
     fun chooseEffects(v: Effects) { effects = v; put { putString("effects", v.key) } }
@@ -127,6 +158,9 @@ object LiteSettings {
     }
 
     fun relock() { unlockedUntil = 0L }
+
+    /** Whether [pin] is the PIN, without unlocking anything: for Kids mode, as in the full app. */
+    fun pinMatches(pin: String): Boolean = pinHash != null && hash(pin) == pinHash
 
     /** Sets the PIN, digits or [arrows] (U, D, L, R), or turns it off with null. */
     fun choosePin(pin: String?, arrows: Boolean = false) {

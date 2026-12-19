@@ -36,7 +36,12 @@ class GamepadDevicesTest {
 
     @Test fun keepsSameNamedKeypadWithOtherIds() {
         assertTrue(GamepadDevices.isPhysicalGamepad("aml_keypad", false, true, 0x045e, 0x028e))
-        assertTrue(GamepadDevices.isPhysicalGamepad("aml_keypad pro", false, true, 0x0001, 0x0001))
+    }
+
+    @Test fun filtersAnyBuiltInInputWithTheDefaultIds() {
+        // MiTV-AETP0's IR receiver (#1423).
+        assertFalse(GamepadDevices.isPhysicalGamepad("ir_keypad", false, true, 0x0001, 0x0001))
+        assertFalse(GamepadDevices.isPhysicalGamepad("aml_keypad pro", false, true, 0x0001, 0x0001))
     }
 
     @Test fun filtersRedmiProjectorBluetoothRemote() {
@@ -48,6 +53,13 @@ class GamepadDevicesTest {
     @Test fun filtersRedmiProjectorBuiltInKeyboardWrapper() {
         assertFalse(GamepadDevices.isPhysicalGamepad("Hi keyboard", false, true, 0x0001, 0x0001))
         assertTrue(GamepadDevices.isPhysicalGamepad("Hi keyboard", false, true, 0x046d, 0xc21f))
+    }
+
+    @Test fun alphabeticKeyboardsAreNotGamepads() {
+        // TCL tcl_m7642's phone-remote stand-ins (issue #1234).
+        assertFalse(GamepadDevices.isPhysicalGamepad("sim-kb", false, true, 0, 0, alphabetic = true))
+        assertFalse(GamepadDevices.isPhysicalGamepad("sim-mouse", false, true, 0, 0, alphabetic = true))
+        assertTrue(GamepadDevices.isPhysicalGamepad("Xbox Wireless Controller", false, true, 0x045e, 0x0b13, alphabetic = false))
     }
 
     @Test fun rejectsDevicesWithoutGamepadSource() {
@@ -64,5 +76,28 @@ class GamepadDevicesTest {
         assertFalse(GamepadDevices.isExternalMouse(isExternal = true, isVirtual = true, supportsMouse = true))
         // Xiaomi's Bluetooth remote: external, keyboard and dpad only.
         assertFalse(GamepadDevices.isExternalMouse(isExternal = true, isVirtual = false, supportsMouse = false))
+    }
+
+    private val window = 180_000L
+
+    @Test fun processGoneWithoutExitRecordIsASystemRestart() {
+        // T966D5 (Android 14): the gamepad's first D-pad press came long after it connected.
+        assertTrue(GamepadDevices.motionDownedSystem(3_600_000L, window, sameBoot = true, newProcess = true, exitRecorded = false))
+    }
+
+    @Test fun processThatLeftARecordEndedByItself() {
+        // MT5879 (Android 11): `am force-stop` 60 s after a mouse connected, USER_REQUESTED record.
+        assertFalse(GamepadDevices.motionDownedSystem(60_000L, window, sameBoot = true, newProcess = true, exitRecorded = true))
+    }
+
+    @Test fun otherBootOrSameProcessNeverCounts() {
+        assertFalse(GamepadDevices.motionDownedSystem(10_000L, window, sameBoot = false, newProcess = true, exitRecorded = false))
+        assertFalse(GamepadDevices.motionDownedSystem(10_000L, window, sameBoot = true, newProcess = false, exitRecorded = false))
+    }
+
+    @Test fun withoutRecordsOnlyWithinTheWindow() {
+        assertTrue(GamepadDevices.motionDownedSystem(30_000L, window, sameBoot = true, newProcess = true, exitRecorded = null))
+        assertFalse(GamepadDevices.motionDownedSystem(window + 1, window, sameBoot = true, newProcess = true, exitRecorded = null))
+        assertFalse(GamepadDevices.motionDownedSystem(-1L, window, sameBoot = true, newProcess = true, exitRecorded = null))
     }
 }

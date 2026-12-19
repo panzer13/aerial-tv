@@ -14,10 +14,13 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.edit
 import app.orchard.tv.ui.components.UhdCanvas
+import app.orchard.tv.ui.components.allowHardwareBitmaps
+import app.orchard.tv.ui.components.frozenDisplay
 import app.orchard.tv.BuildConfig
 import app.orchard.tv.guard.GuardSetup
 import app.orchard.tv.settings.AerialSettings
 import app.orchard.tv.system.DiagLog
+import app.orchard.tv.ui.home.fileFramesJam
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,7 +51,14 @@ data class Wallpaper(
 
 /** System: none of Aerial's; the TV's own screensaver starts as the firmware has it (SystemScreensaver). */
 enum class ScreensaverMode(val key: String) {
-    Aerial("aerial"), Photos("photos"), Clock("clock"), Videos("videos"), System("system");
+    Aerial("aerial"), Photos("photos"), Clock("clock"), Videos("videos"), System("system"),
+
+    /**
+     * No screensaver: when the time comes the TV goes to sleep, through the guard
+     * (HomeGuardService.sleep, issue #1436). Offered only where the guard can; where it cannot
+     * when the time comes, the clock shows instead.
+     */
+    Sleep("sleep");
 
     companion object {
         fun of(key: String?) = entries.firstOrNull { it.key == key } ?: Aerial
@@ -61,7 +71,7 @@ enum class ScreensaverMode(val key: String) {
  *
  * - Built-in: Aerial's own Mac-style pictures, drawn on the TV ([Gradients]).
  * - Daily: Bing's photo of the day (cn.bing.com, reachable from China without a proxy). The last
- *   eight are kept; "daily:latest" always follows the newest.
+ *   eight and the one selected by date are kept; "daily:latest" follows the newest.
  * - Photos: pictures uploaded from a phone through the setup page ([PhoneServer]). "photos:rotate"
  *   shows a different one of them each day (issue #27).
  * - Auto: the previous behaviour, light taken from the focused app's artwork.
@@ -79,6 +89,9 @@ object Wallpapers {
     private const val TAG = "AerialWallpaper"
     const val LATEST_DAILY = "daily:latest"
     private const val DAILY_RETRY_MS = 30 * 60 * 1000L
+    /** A video's poster (#1158): sharp enough for its card, small to keep (about 60 KB). */
+    private const val POSTER_W = 960
+    private const val POSTER_H = 540
     const val AUTO = "auto"
     const val ROTATE_PHOTOS = "photos:rotate"
     const val LIVE = "aerial:live"
@@ -177,13 +190,19 @@ object Wallpapers {
      */
     var filmGlassless by mutableStateOf(false)
 
+
     /** Goes up when a moving wallpaper's picture changes, so its card in Personalize is made again. */
     var pictureVersion by mutableIntStateOf(0); private set
 
     private var backdropJob: Job? = null
     private var started = false
 
-    /** The UI's size in pixels. Pictures are decoded to it: 1080p on most TVs, 4K where the UI is. */
+    /**
+     * The UI's size in pixels. Pictures are decoded to it: 1080p on most TVs, 4K where the UI is.
+     * Portrait where the window is: a monitor stood on end, its box turned to portrait, gives Aerial
+     * a 1080×1920 window though it asks for landscape, and a 16:9 picture drawn into it was
+     * stretched to three times its height (HK1RBOX-X50, Android 14, #1416 #1255).
+     */
     var screenW = 1920; private set
     var screenH = 1080; private set
 
@@ -191,12 +210,7 @@ object Wallpapers {
         if (started) return
         started = true
         app = context.applicationContext
-        // Home drawn at the panel's size (UhdCanvas) gets pictures of that size.
-        val scale = UhdCanvas.scale(context)
-        context.resources.displayMetrics.let {
-            screenW = (maxOf(it.widthPixels, it.heightPixels) * scale).roundToInt()
-            screenH = (minOf(it.widthPixels, it.heightPixels) * scale).roundToInt()
-        }
+        measure(context).let { (w, h) -> screenW = w; screenH = h }
         selectedId = (prefs.getString("selected", LATEST_DAILY) ?: LATEST_DAILY)
             // A built-in wallpaper from before the Mac-style set: its nearest one now.
             .let { if (it.startsWith("grad:")) "grad:" + Gradients.currentKey(it.removePrefix("grad:")) else it }
@@ -213,6 +227,28 @@ object Wallpapers {
         scope.launch(Dispatchers.IO) { clearStaleUploads() }
         // Installs from before 1.42 have a baked picture but no copy yet.
         scope.launch(Dispatchers.IO) { keepForLockedBoot() }
+    }
+
+    /** [context]'s window in pixels, times the panel's scale where Home is drawn at 4K (UhdCanvas). */
+    private fun measure(context: Context): Pair<Int, Int> {
+        val scale = UhdCanvas.scale(context)
+        val m = context.resources.displayMetrics
+        return (m.widthPixels * scale).roundToInt() to (m.heightPixels * scale).roundToInt()
+    }
+
+    /**
+     * Pictures sized for [context]'s window, which is Home's or the screensaver's: [init] may have
+     * come from a receiver first, and the box may be turned while Aerial runs. A new size bakes
+     * the backdrop again (its key has the size in it).
+     */
+    fun fitScreen(context: Context) {
+        if (!started) return
+        val (w, h) = measure(context)
+        if (w <= 0 || h <= 0 || (w == screenW && h == screenH)) return
+        DiagLog.i("wallpaper size ${screenW}x$screenH -> ${w}x$h")
+        screenW = w
+        screenH = h
+        rebuildBackdrop()
     }
 
     /**
@@ -262,21 +298,33 @@ object Wallpapers {
     fun resolve(id: String = selectedId): Wallpaper? = when (id) {
         LATEST_DAILY -> items.firstOrNull { it.kind == WallpaperKind.Daily }
         ROTATE_PHOTOS -> items.filter { it.kind == WallpaperKind.Photo }.sortedBy { it.id }.let { photos ->
-            if (photos.isEmpty()) resolve(LATEST_DAILY) else photos[Math.floorMod(today(), photos.size)]
+            if (photos.isEmpty()) resolve(LATEST_DAILY) else photos[Math.floorMod(photoSlot(), photos.size)]
         }
         // Inputs are listed after Home starts; until then the input is taken on trust.
         else -> items.firstOrNull { it.id == id }
             ?: if (isSource(id)) Wallpaper(id, WallpaperKind.Source, id.substringAfterLast('/')) else null
     }
 
-    private fun today(): Long = java.time.LocalDate.now().toEpochDay()
+    /**
+     * Which turn "My Photos, in turn" is on: the day, or with a shorter interval chosen
+     * (AerialSettings.photoMinutes, #1314), the count of such intervals in local time.
+     */
+    private fun photoSlot(): Long {
+        val minutes = AerialSettings.photoMinutes
+        if (minutes >= AerialSettings.DAY_MINUTES) return java.time.LocalDate.now().toEpochDay()
+        val now = System.currentTimeMillis()
+        return (now + java.util.TimeZone.getDefault().getOffset(now)) / 60_000L / minutes
+    }
 
-    /** The day the rotating photo was last picked for; a new day picks the next one. */
-    private var rotatedOn = 0L
+    /** The turn the rotating photo was last picked for; a new one picks the next photo. */
+    private var rotatedOn = Long.MIN_VALUE
 
-    /** Moves "My Photos, rotating" on to today's photo; Aerial calls it whenever Home comes back. */
+    /**
+     * Moves "My Photos, in turn" on to the photo for now; Aerial calls it whenever Home comes back,
+     * and each minute while Home is in front.
+     */
     fun rotateIfDue() {
-        if (!started || selectedId != ROTATE_PHOTOS || rotatedOn == today()) return
+        if (!started || selectedId != ROTATE_PHOTOS || rotatedOn == photoSlot()) return
         rebuildBackdrop()
     }
 
@@ -288,6 +336,14 @@ object Wallpapers {
         else -> null
     }
 
+    /**
+     * For the photo screensaver: a portrait photo of the owner's whole, on a blurred copy of itself
+     * (Images.decodeWhole, issue #647); anything else as [picture]. Call off the main thread.
+     */
+    fun saverPicture(wp: Wallpaper, w: Int, h: Int): Bitmap? =
+        if (wp.kind == WallpaperKind.Photo) fileFor(wp)?.takeIf { it.exists() }?.let { Images.decodeWhole(it, w, h) }
+        else picture(wp, w, h)
+
     /** Full picture at [w]×[h] without shading, for the photo screensaver. Call off the main thread. */
     fun picture(wp: Wallpaper, w: Int, h: Int): Bitmap? = when (wp.kind) {
         WallpaperKind.Builtin -> Gradients.byKey(wp.id.removePrefix("grad:"))?.let { Gradients.render(it, w, h) }
@@ -296,19 +352,81 @@ object Wallpapers {
         // Until a film has stopped on a frame, the first built-in stands in.
         WallpaperKind.Live -> liveFrame.takeIf { it.exists() }?.let { Images.decodeCover(it, w, h) }
             ?: Gradients.render(Gradients.presets.first(), w, h)
-        // Until one of its films has stopped on a frame, the first film's opening frame.
-        WallpaperKind.Video -> videoFrame.takeIf { videoFrameIsOf(wp.id) }?.let { Images.decodeCover(it, w, h) }
-            ?: firstVideoFrame(wp.id, w, h) ?: Gradients.render(Gradients.presets.first(), w, h)
+        WallpaperKind.Video -> videoPicture(wp.id, w, h) ?: Gradients.render(Gradients.presets.first(), w, h)
         WallpaperKind.Source -> Gradients.byKey(SOURCE_PICTURE)?.let { Gradients.render(it, w, h) }
     }
 
+    /** The frame one of [id]'s films last stopped on, else the first film's poster or opening frame. */
+    private fun videoPicture(id: String, w: Int, h: Int): Bitmap? =
+        videoFrame.takeIf { videoFrameIsOf(id) }?.let { Images.decodeCover(it, w, h) } ?: firstVideoFrame(id, w, h)
+
+    /** A film's own picture for its card, kept beside it, so it goes when the film is deleted. */
+    private fun posterOf(film: ScreensaverVideo) = File(film.file.parentFile, "poster.jpg")
+
+    /** The poster kept for the owner's video [film], if one was; never read from the film itself. */
+    fun videoPoster(film: String, w: Int, h: Int): Bitmap? =
+        videoFilms(VIDEOS).firstOrNull { it.id == film }?.let(::posterOf)?.takeIf { it.exists() }?.let { Images.decodeCover(it, w, h) }
+
+    private fun keepPoster(film: ScreensaverVideo, frame: Bitmap) {
+        val poster = posterOf(film)
+        if (poster.exists()) return
+        val part = File(poster.path + ".part")
+        runCatching {
+            val scaled = Images.cover(frame, POSTER_W, POSTER_H)
+            try {
+                part.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+            } finally {
+                if (scaled !== frame) scaled.recycle()
+            }
+            check(part.renameTo(poster))
+        }.onFailure { part.delete(); Log.w(TAG, "could not keep a video's poster", it) }
+    }
+
+    /**
+     * The first film's poster, else its opening frame, kept as the poster once read. The read gave
+     * nothing at times on TCL MT9655 (issue #1158, 4K films, perhaps while one played behind Home),
+     * and the card then showed the first built-in picture until Aerial restarted. Not read where
+     * the media server would jam on the file (TCL's extractor, TCL MT5879; issue #1188).
+     */
     private fun firstVideoFrame(id: String, w: Int, h: Int): Bitmap? {
         val film = videoFilms(id).firstOrNull() ?: return null
+        val poster = posterOf(film)
+        if (w <= POSTER_W && poster.exists()) Images.decodeCover(poster, w, h)?.let { return it }
+        if (filmGlassless || fileFramesJam(app)) return keyFrameInApp(film, w, h)
         val mmr = android.media.MediaMetadataRetriever()
         return try {
             mmr.setDataSource(film.file.path)
-            mmr.getFrameAtTime(0)?.let { Images.cover(it, w, h) }
-        } catch (_: Exception) { null } finally { runCatching { mmr.release() } }
+            val frame = mmr.getFrameAtTime(0) ?: return null.also { DiagLog.i("video poster: no frame of ${film.id}") }
+            keepPoster(film, frame)
+            Images.cover(frame, w, h).also { if (it !== frame) frame.recycle() }
+        } catch (e: Exception) {
+            DiagLog.i("video poster: ${film.id} not read (${e.javaClass.simpleName})")
+            null
+        } finally { runCatching { mmr.release() } }
+    }
+
+    /** Films whose key frame could not be read in this process, not tried again until a restart. */
+    private val keyFrameFailed = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * Where the media server's retriever is not used: the film's first key frame read and decoded
+     * in this process (FilmKeyFrame), kept as the poster. Without it Home's picture under a video
+     * wallpaper stayed the first built-in gradient on TCL MT5879, the retriever shut out by TCL's
+     * extractor (issue #1622, TCL 75Q9K). Once per film; a failure is remembered until a restart.
+     */
+    private fun keyFrameInApp(film: ScreensaverVideo, w: Int, h: Int): Bitmap? {
+        if (film.id in keyFrameFailed) return null
+        return runCatching {
+            val frame = kotlinx.coroutines.runBlocking {
+                AerialStream.keyFrameOfFile(film.file, "poster:${film.id}", 0, maxOf(w, POSTER_W), maxOf(h, POSTER_H))
+            }
+            DiagLog.i("video poster: ${film.id} read in the app (${frame.codec}, ${frame.readMs + frame.decodeMs + frame.convertMs} ms)")
+            keepPoster(film, frame.bitmap)
+            Images.cover(frame.bitmap, w, h).also { if (it !== frame.bitmap) frame.bitmap.recycle() }
+        }.onFailure {
+            keyFrameFailed += film.id
+            DiagLog.i("video poster: ${film.id} not read in the app (${it.javaClass.simpleName} ${it.message.orEmpty().take(60)})")
+        }.getOrNull()
     }
 
     /** Drops the thumbnails (about 330 KB each); the picker makes them again when it opens. */
@@ -320,7 +438,12 @@ object Wallpapers {
         // A frame kept meanwhile (useLiveFrame) makes this one old: shown, not kept.
         val version = pictureVersion
         val wp = (if (id == LATEST_DAILY || id == ROTATE_PHOTOS) resolve(id) else items.firstOrNull { it.id == id }) ?: return null
-        val b = if (wp.kind == WallpaperKind.Auto) Gradients.render(Gradients.autoThumb, 384, 216) else picture(wp, 384, 216)
+        val b = when (wp.kind) {
+            WallpaperKind.Auto -> Gradients.render(Gradients.autoThumb, 384, 216)
+            // Not kept while no frame of the film can be had: the next look tries again (issue #1158).
+            WallpaperKind.Video -> videoPicture(id, 384, 216) ?: return Gradients.render(Gradients.presets.first(), 384, 216)
+            else -> picture(wp, 384, 216)
+        }
         if (b != null) synchronized(thumbs) { if (version == pictureVersion) thumbs[id] = b }
         return b
     }
@@ -334,7 +457,7 @@ object Wallpapers {
                 frosted = null
                 return@launch
             }
-            rotatedOn = today()
+            rotatedOn = photoSlot()
             val wp = resolve(id) ?: resolve(DEFAULT_FALLBACK)
             val key = wp?.let(::bakedKey)
             if (key != null && key == bakedKey && backdrop != null) return@launch
@@ -349,7 +472,17 @@ object Wallpapers {
             }
             backdrop = bmp?.asImageBitmap()
             frosted = frost?.asImageBitmap()
-            if (key != null && bmp != null && frost != null) saveBaked(key, bmp, frost)
+            if (key != null && bmp != null && frost != null) {
+                saveBaked(key, bmp, frost)
+                if (backdrop?.asAndroidBitmap() === bmp) {
+                    val hw = withContext(Dispatchers.Default) { bmp.frozenDisplay(recycleOriginal = false) }
+                    if (backdrop?.asAndroidBitmap() === bmp && hw !== bmp) {
+                        backdrop = hw.asImageBitmap()
+                    } else if (hw !== bmp) {
+                        hw.recycle()
+                    }
+                }
+            }
         }
     }
 
@@ -385,9 +518,12 @@ object Wallpapers {
         if (selectedId == AUTO) return
         runCatching {
             val key = File(bakedDir, "key").takeIf { it.exists() }?.readText() ?: return
-            val home = BitmapFactory.decodeFile(File(bakedDir, "home.jpg").path) ?: return
+            val opts = if (allowHardwareBitmaps && Build.VERSION.SDK_INT >= 26) {
+                BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.HARDWARE; inMutable = false }
+            } else null
+            val home = BitmapFactory.decodeFile(File(bakedDir, "home.jpg").path, opts) ?: return
             val frost = BitmapFactory.decodeFile(File(bakedDir, "frost.png").path) ?: return
-            if (home.width != screenW || home.height != screenH) return
+            if (home.width != screenW || home.height != screenH) { home.recycle(); frost.recycle(); return }
             backdrop = home.asImageBitmap()
             frosted = frost.asImageBitmap()
             bakedKey = key
@@ -444,25 +580,77 @@ object Wallpapers {
         backdrop = frame.asImageBitmap()
     }
 
-    suspend fun useLiveFrame(frame: Bitmap, film: String, atMs: Long) {
-        if (!moves()) return
+    /** A frame of the aerial film made ready to be the picture ([prepareLiveFrame]), its glass made. */
+    class PreparedFrame(val frame: Bitmap, val frost: Bitmap)
+
+    /** The slow part of a picture ahead of time, off the main thread: its glass (Images.frost). */
+    suspend fun prepareLiveFrame(frame: Bitmap): PreparedFrame =
+        withContext(Dispatchers.Default) { PreparedFrame(frame, Images.frost(frame)) }
+
+    /**
+     * [prepared] becomes the moving wallpaper's picture at once, as film [film] at [atMs]; its file
+     * and the baked Home are written after, apart, so Home coming back on it does not wait for them
+     * (the screensaver's pictures: LiveWallpaper.SaverFrames for the aerials, VideoSaverFrames for
+     * the owner's videos). Not a film the wallpaper does not play (another video than the one chosen).
+     */
+    fun applyLiveFrame(prepared: PreparedFrame, film: String, atMs: Long): Boolean {
         val id = selectedId
+        if (!moves()) return false
+        val video = isVideo(id)
+        if (id.startsWith(VIDEO_PREFIX) && film != id.removePrefix(VIDEO_PREFIX)) return false
         backdropJob?.cancel()
-        val key = if (isVideo(id)) "video" else "live"
-        if (!isVideo(id)) leftHere = null
+        if (video) videoLeftHere = null else leftHere = null
+        val key = if (video) "video" else "live"
         prefs.edit { putString("${key}_film", film).putLong("${key}_at", atMs).remove("${key}_left_film").remove("${key}_left_at") }
+        // The frame is both the film's own card and the card that plays them all in turn (useLiveFrame).
+        synchronized(thumbs) { thumbs.remove(id); if (video) { thumbs.remove(VIDEOS); thumbs.remove(VIDEO_PREFIX + film) } }
+        backdrop = prepared.frame.asImageBitmap()
+        frosted = prepared.frost.asImageBitmap()
+        pictureVersion++
+        val target = if (video) videoFrame else liveFrame
+        scope.launch(Dispatchers.IO) {
+            val part = File(target.path + ".part")
+            runCatching { part.outputStream().use { prepared.frame.compress(Bitmap.CompressFormat.JPEG, 90, it) } }
+                .onFailure { Log.w(TAG, "could not keep the film's frame", it) }
+            if (part.exists() && !part.renameTo(target)) part.delete()
+            if (video) videoFilms(VIDEOS).firstOrNull { it.id == film }?.let { keepPoster(it, prepared.frame) }
+            if (selectedId == id) resolve(id)?.let { saveBaked(bakedKey(it), prepared.frame, prepared.frost) }
+        }
+        return true
+    }
+
+    suspend fun useLiveFrame(frame: Bitmap, film: String, atMs: Long, wanted: () -> Boolean = { true }): Boolean {
+        if (!moves()) return false
+        val id = selectedId
+        val key = if (isVideo(id)) "video" else "live"
+        val target = if (isVideo(id)) videoFrame else liveFrame
+        val part = File(target.path + ".part")
+        // The slow part first, the spot, the file and the picture after, all at once: written
+        // first, the spot had caught up while Home, back in between, still showed the old
+        // picture (0.5-1.5 s on TCL MT5879). [wanted] no longer, nothing changes.
         val (bmp, frost) = withContext(Dispatchers.Default) {
-            runCatching { (if (isVideo(id)) videoFrame else liveFrame).outputStream().use { frame.compress(Bitmap.CompressFormat.JPEG, 90, it) } }
+            runCatching { part.outputStream().use { frame.compress(Bitmap.CompressFormat.JPEG, 90, it) } }
                 .onFailure { Log.w(TAG, "could not keep the film's frame", it) }
             // Not shaded, as the film is not (HomeBackground).
             Images.frost(frame).let { frost -> frame to frost }
         }
+        if (!wanted() || selectedId != id) {
+            part.delete()
+            return false
+        }
+        backdropJob?.cancel()
+        if (part.exists() && !part.renameTo(target)) part.delete()
+        if (isVideo(id)) videoLeftHere = null else leftHere = null
+        prefs.edit { putString("${key}_film", film).putLong("${key}_at", atMs).remove("${key}_left_film").remove("${key}_left_at") }
+        // The film's own card keeps a picture when another film is chosen.
+        if (isVideo(id)) withContext(Dispatchers.IO) { videoFilms(VIDEOS).firstOrNull { it.id == film }?.let { keepPoster(it, frame) } }
         // The frame is both the film's own card and the card that plays them all in turn.
         synchronized(thumbs) { thumbs.remove(id); if (isVideo(id)) { thumbs.remove(VIDEOS); thumbs.remove(VIDEO_PREFIX + film) } }
         backdrop = bmp.asImageBitmap()
         frosted = frost.asImageBitmap()
         pictureVersion++
         resolve(id)?.let { saveBaked(bakedKey(it), bmp, frost) }
+        return true
     }
 
     /**
@@ -501,6 +689,12 @@ object Wallpapers {
      * The aerial film was let go at [atMs] into [film] with no frame taken: it goes on from there.
      * Not [persist]ed: kept in memory only, for a screensaver that reports where it is every second.
      */
+    /** Forgets where the film was let go: it goes on from the picture's own moment ([liveSpot]). */
+    fun dropLeftLiveSpot() {
+        leftHere = null
+        prefs.edit { remove("live_left_film").remove("live_left_at") }
+    }
+
     fun leaveLiveFilm(film: String, atMs: Long, persist: Boolean = true) {
         // Kept whatever the wallpaper: a screensaver of aerials over another one leaves its film
         // here too, so the aerial wallpaper chosen later begins on it (AerialSet).
@@ -515,6 +709,18 @@ object Wallpapers {
             prefs.edit { putString("live_left_film", film).putLong("live_left_at", atMs) }
         }
     }
+
+    /**
+     * Where the owner's video wallpaper was let go (into an app, or a screensaver of its own), held
+     * in memory until a frame of it, or a later one, is the picture: a screensaver of their videos
+     * starts from here (HomeVideo.start), as the picture behind the app may still be on its way.
+     */
+    @Volatile
+    private var videoLeftHere: Pair<String, Long>? = null
+
+    fun leaveVideo(film: String, atMs: Long) { videoLeftHere = film to atMs }
+
+    fun videoLeftSpot(): Pair<String, Long>? = videoLeftHere
 
     /** The same for the owner's videos: which one and where it last stopped. */
     fun videoSpot(): Pair<String, Long>? {
@@ -583,7 +789,13 @@ object Wallpapers {
         filmFrost = withContext(Dispatchers.Default) {
             val src = start.asAndroidBitmap()
             val quarter = Bitmap.createScaledBitmap(src, src.width / 4, src.height / 4, true)
-            Images.frost(Bitmap.createScaledBitmap(quarter, 16, 9, true))
+            val tiny = Bitmap.createScaledBitmap(quarter, 16, 9, true)
+            if (quarter !== src) quarter.recycle()
+            try {
+                Images.frost(tiny)
+            } finally {
+                if (tiny !== src) tiny.recycle()
+            }
         }.asImageBitmap()
     }
 
@@ -675,18 +887,26 @@ object Wallpapers {
     fun refreshDailyIfStale(networkCameUp: Boolean = false) {
         if (!started) return
         val since = System.currentTimeMillis() - lastDailyRefresh
-        val due = since >= 6 * 60 * 60 * 1000L ||
+        // A clock set back (a TV that booted ahead of the time) makes since negative: due as well.
+        val due = since < 0 || since >= 6 * 60 * 60 * 1000L ||
             (dailyFailed && (networkCameUp || since >= 10 * 60 * 1000L)) ||
             (!hasTodaysDaily() && since >= DAILY_RETRY_MS)
         if (due) scope.launch { refreshDaily() }
     }
 
-    /** Bing's dates are China's, as yyyyMMdd. */
-    private fun hasTodaysDaily(): Boolean {
-        val today = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"))
-            .format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
-        return readDailyIndex().any { it.first >= today }
-    }
+    /**
+     * Whether the newest photo on hand is still the current one. Bing's `startdate` is not the day
+     * the photo is shown in China: the one up from 00:00 on the 20th (China time) is dated the 19th,
+     * its `fullstartdate` 202611191600 being UTC (checked against cn.bing.com 2026-11-20). Compared
+     * with China's date, today's photo never seemed to be there: the half-hourly retry ran all day,
+     * and a Home coming back after midnight within half an hour of one did not look again, so the
+     * new photo waited for the next round (Sony BRAVIA 2015, Android 7, issue #1630). The next photo
+     * is due a day after the newest one's start; an index from before has no start and is fetched.
+     */
+    private fun hasTodaysDaily(): Boolean = runCatching {
+        val arr = JSONArray(File(dailyDir, "index.json").readText())
+        dailyIsCurrent((0 until arr.length()).map { arr.getJSONObject(it).optString("start") }, System.currentTimeMillis())
+    }.getOrDefault(false)
 
     private var dailyRetry: Job? = null
 
@@ -722,19 +942,21 @@ object Wallpapers {
                     val date = img.getString("startdate")
                     val file = File(dailyDir, "$date.jpg")
                     if (!file.exists()) {
-                        // url is the 1920×1080 picture; a UI drawn above 1080p gets the UHD one.
-                        val path = if (screenW > 1920) img.getString("urlbase") + "_UHD.jpg" else img.getString("url")
+                        // url is the 1920×1080 picture; a UI drawn above 1080p gets the UHD one, and
+                        // so does a portrait one, which shows only its middle, 1080 px tall in the small one.
+                        val path = if (screenW > 1920 || screenH > 1080) img.getString("urlbase") + "_UHD.jpg" else img.getString("url")
                         val bytes = get("https://cn.bing.com" + path)
                         file.writeBytes(bytes)
                     }
                     val copyright = img.optString("copyright")
                     val title = img.optString("title").ifBlank { copyright.substringBefore(" (").ifBlank { date } }
-                    index.put(JSONObject().put("date", date).put("title", title).put("caption", copyright))
+                    index.put(
+                        JSONObject().put("date", date).put("title", title).put("caption", copyright)
+                            .put("start", img.optString("fullstartdate")),
+                    )
                 }
-                File(dailyDir, "index.json").writeText(index.toString())
-                // Keep only what Bing still lists.
-                val keep = (0 until index.length()).map { index.getJSONObject(it).getString("date") + ".jpg" }.toSet()
-                dailyDir.listFiles { f -> f.extension == "jpg" && f.name !in keep }?.forEach { it.delete() }
+                val selected = if (before == market) prefs.getString("selected", null) else null
+                writeDailyIndex(dailyDir, index, selected)
                 true
             }.onFailure { Log.w(TAG, "daily photos unavailable", it) }.isSuccess.also { dailyFailed = !it }
         }
@@ -750,14 +972,34 @@ object Wallpapers {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 10_000
         c.readTimeout = 20_000
-        return c.inputStream.use { it.readBytes() }.also { c.disconnect() }
+        return try {
+            c.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > MAX_DAILY_BYTES) error("wallpaper response too large")
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        } finally {
+            c.disconnect()
+        }
     }
+
+    private const val MAX_DAILY_BYTES = 16 * 1024 * 1024
+    private const val MIN_PHOTO_FREE_BYTES = 256L * 1024 * 1024
 
     // ---- uploads ----
 
-    /** Stores an uploaded picture, downscaled to at most 2560 px wide, and returns its id. */
+    /** Stores an uploaded picture, halved until its longer side is under 5120 px, and returns its id. */
     suspend fun addPhoto(input: InputStream): String? = io.withLock {
         val id = withContext(Dispatchers.IO) {
+            if (photoDir.usableSpace < MIN_PHOTO_FREE_BYTES) return@withContext null
             val tmp = File.createTempFile("upload", ".bin", app.cacheDir)
             try {
                 tmp.outputStream().use { input.copyTo(it) }
@@ -766,15 +1008,19 @@ object Wallpapers {
                 if (bounds.outWidth <= 0) return@withContext null
                 // Stored upright: the JPEG written below keeps no EXIF, so the turn is applied now.
                 val orientation = Images.exifOrientation(tmp)
-                val wide = if (Images.quarterTurn(orientation)) bounds.outHeight else bounds.outWidth
+                // By the longer side, turned or not: by the width alone a tall, narrow picture (a long
+                // screenshot, a portrait panorama) was decoded whole, tens of MB on a TV with little memory
+                // (issue #1651, Null9797's review).
+                val longest = maxOf(bounds.outWidth, bounds.outHeight)
                 var sample = 1
-                while (wide / (sample * 2) >= 2560) sample *= 2
+                while (longest / (sample * 2) >= 2560) sample *= 2
                 val decoded = BitmapFactory.decodeFile(tmp.path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return@withContext null
                 val bmp = Images.upright(decoded, orientation)
-                val name = System.currentTimeMillis().toString(36)
-                File(photoDir, "$name.jpg").outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-                bmp.recycle()
-                "photo:$name"
+                try {
+                    storePhoto(photoDir, tmp) { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                } finally {
+                    bmp.recycle()
+                }
             } finally {
                 tmp.delete()
             }

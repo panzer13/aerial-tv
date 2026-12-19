@@ -55,6 +55,8 @@ class PhoneServer private constructor(private val context: Context, private val 
         fun wallpaperChanged(rebake: Boolean)
         fun settingsChanged()
         fun weatherChanged()
+        /** Every app Kids mode can show, in Home's order. */
+        fun kidsCandidates(): List<AppEntry>
     }
 
     override fun serve(session: IHTTPSession): Response {
@@ -64,8 +66,31 @@ class PhoneServer private constructor(private val context: Context, private val 
         val path = uri.removePrefix(prefix).ifEmpty { "/" }
         val post = session.method == Method.POST
         return runCatching {
+            // Kids and Elders mode: nothing changes from here without the parental PIN, as in the full app.
+            if (post && path != "/api/kids/unlock" && path != "/api/kids/start" && (onMain { Kids.active } || path.startsWith("/api/kids/")) &&
+                !pinOk(session.headers["x-aerial-pin"])
+            ) return json(state().put("saved", false).put("kidsLocked", true))
             when {
                 path == "/" -> newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", page())
+                post && path == "/api/kids/unlock" -> {
+                    val ok = pinOk(form(session)["pin"])
+                    json(state().put("saved", ok).put("pinRight", ok))
+                }
+                post && path == "/api/kids/allow" -> {
+                    val minutes = form(session)["minutes"]?.toIntOrNull()
+                    onMain { Kids.allow(minutes?.takeIf { it > 0 }) }
+                    json(state().put("saved", true))
+                }
+                post && path == "/api/kids/config" -> kidsConfig(form(session))
+                post && path == "/api/kids/leave" -> {
+                    onMain { Kids.suspend() }
+                    json(state().put("saved", true))
+                }
+                post && path == "/api/kids/start" -> {
+                    val can = onMain { Kids.enabled && Kids.allowed.isNotEmpty() }
+                    if (can) onMain { Kids.start() }
+                    json(state().put("saved", can))
+                }
                 path == "/api/state" -> json(state())
                 path == "/api/diagnostics" -> text(Response.Status.OK, diagnostics())
                 path.startsWith("/thumb/") -> thumb(java.net.URLDecoder.decode(path.removePrefix("/thumb/"), "UTF-8"))
@@ -86,6 +111,7 @@ class PhoneServer private constructor(private val context: Context, private val 
                     val known = when (f["key"]) {
                         "showWeather" -> { onMain { LiteSettings.chooseShowWeather(on); ops.settingsChanged() }; true }
                         "screensaverClock" -> { onMain { LiteSettings.chooseScreensaverClock(on); ops.settingsChanged() }; true }
+                        "screensaverCaption" -> { onMain { LiteSettings.chooseScreensaverCaption(on); ops.settingsChanged() }; true }
                         else -> false
                     }
                     json(state().put("saved", known))
@@ -101,13 +127,13 @@ class PhoneServer private constructor(private val context: Context, private val 
                     json(state())
                 }
                 post && path == "/api/upload" -> upload(session)
-                post && path == "/api/videos/upload" -> video(session)
+                post && path == "/api/videos/send" -> video(session)
                 post && path == "/api/videos/delete" -> {
                     val removed = ScreensaverVideos.delete(context, form(session)["id"].orEmpty())
                     json(state().put("removed", removed))
                 }
                 path.startsWith("/tile/") -> tile(java.net.URLDecoder.decode(path.removePrefix("/tile/"), "UTF-8"), own = session.parameters["art"]?.firstOrNull() == "own")
-                path.startsWith("/library/") -> libraryPicture(java.net.URLDecoder.decode(path.removePrefix("/library/"), "UTF-8"))
+                path.startsWith("/library/") -> libraryPicture(java.net.URLDecoder.decode(path.removePrefix("/library/"), "UTF-8"), session.parameters["c"]?.firstOrNull())
                 post && path == "/api/icon" -> icon(session)
                 post && path == "/api/app/name" -> {
                     val f = form(session)
@@ -125,6 +151,7 @@ class PhoneServer private constructor(private val context: Context, private val 
                     if (known && name.isNotEmpty()) onMain { ops.renameFolder(id, name) }
                     json(state().put("saved", known && name.isNotEmpty()))
                 }
+                path == "/api/library/all" -> json(libraryCatalog())
                 post && path == "/api/icon/pick" -> {
                     val f = form(session)
                     val pkg = f["app"].orEmpty()
@@ -133,11 +160,22 @@ class PhoneServer private constructor(private val context: Context, private val 
                         "own" -> IconLibrary.Pick.Own
                         else -> null
                     }
-                    val ok = installed(pkg) && pick != null && (pick != IconLibrary.Pick.Library || IconLibrary.has(pkg))
+                    val choice = f["choice"]?.takeIf { it.isNotEmpty() }
+                    // Another app's picture, from the whole library (#1486), fetched first.
+                    val from = f["from"]?.takeIf { it.isNotEmpty() && it != pkg }
+                    val ok = installed(pkg) && pick != null && when {
+                        pick != IconLibrary.Pick.Library -> true
+                        from != null -> choice != null && IconLibrary.catalog()[from].orEmpty().any { it.id == choice }
+                        else -> IconLibrary.choices(pkg).any { choice == null || it.id == choice }
+                    }
+                    if (ok && from != null && !IconLibrary.fetch(IconLibrary.catalog()[from].orEmpty().first { it.id == choice })) {
+                        return@runCatching json(state().put("saved", false))
+                    }
                     if (ok) {
                         CustomIcons.clear(pkg)
-                        // The library is what every app uses anyway: kept as no pick.
-                        IconLibrary.choose(pkg, pick.takeIf { it != IconLibrary.Pick.Library })
+                        // Kept even for the library: a firmware app drawn as Aerial's own tile
+                        // takes it only when picked, as in the full app.
+                        IconLibrary.choose(pkg, pick, choice, from)
                         onMain { ops.iconsChanged() }
                     }
                     json(state().put("saved", ok))
@@ -167,7 +205,7 @@ class PhoneServer private constructor(private val context: Context, private val 
     }
 
     private fun page(): String = context.assets.open("web/index.html").bufferedReader().use { it.readText() }
-        .replace("{{DEVICE}}", Build.MODEL.replace("_", " "))
+        .replace("{{DEVICE}}", escapeHtml(Build.MODEL.replace("_", " ")))
 
     /** Every app Lite lists, by the name Home shows. */
     private fun loaded(): List<AppEntry> = onMain { (ops.home().filter { it.folder == null } + ops.folderApps().values.flatten() + ops.hidden()).distinctBy { it.key } }
@@ -186,9 +224,12 @@ class PhoneServer private constructor(private val context: Context, private val 
             .put("videos", JSONArray().apply {
                 ScreensaverVideos.all(context).forEach { put(JSONObject().put("id", it.id).put("name", it.name)) }
             })
+            .put("videoRoom", ScreensaverVideos.room(context))
             .put("focusStyle", LiteSettings.focusStyle.key)
+            .put("kids", onMain { kidsState() })
             .put("showWeather", LiteSettings.showWeather)
             .put("screensaverClock", LiteSettings.screensaverClock)
+            .put("screensaverCaption", LiteSettings.screensaverCaption)
             .put("wallpapers", list)
             .put("apps", JSONArray().apply {
                 // By the name Home shows; [default] is the one a blank name goes back to.
@@ -196,12 +237,13 @@ class PhoneServer private constructor(private val context: Context, private val 
                     val own = AppNames.of(a.key)
                     val icon = when {
                         CustomIcons.has(a.key) -> "custom"
-                        IconLibrary.has(a.key) && IconLibrary.uses(a.key) -> "library"
+                        IconLibrary.has(a.key) && AppCatalog.usesLibrary(a.key) -> "library"
                         else -> "own"
                     }
                     put(JSONObject().put("key", a.key).put("label", a.label).put("default", if (own != null) appLabel(a.key) ?: a.label else a.label)
                         .put("name", own ?: "")
                         .put("custom", CustomIcons.has(a.key)).put("library", IconLibrary.has(a.key)).put("icon", icon)
+                        .put("choices", libraryChoices(a.key, icon == "library"))
                         .put("stamp", CustomIcons.stamp(a.key) + IconLibrary.stamp(a.key) + icon.hashCode()))
                 }
             })
@@ -277,15 +319,55 @@ class PhoneServer private constructor(private val context: Context, private val 
     private fun tile(key: String, own: Boolean): Response {
         val app = onMain { (ops.home() + ops.folderApps().values.flatten() + ops.hidden()).firstOrNull { it.key == key } }
             ?: return text(Response.Status.NOT_FOUND, "")
-        val art = (if (own && app.folder == null) ops.ownArt(app) else null) ?: app.tile
+        // A pick or an upload replies before Home's asynchronous reload: drawn from the saved
+        // picture or the pick, so the phone does not cache the old tile under the new URL.
+        val isApp = app.folder == null
+        val library = isApp && !own && IconLibrary.has(key)
+        val picked = if (own || !isApp) null
+            else CustomIcons.load(key) ?: if (library && AppCatalog.usesLibrary(key)) IconLibrary.load(key) else null
+        val owned = if (picked == null && isApp && (own || library)) ops.ownArt(app) else null
+        val art = picked ?: owned ?: app.tile
         // Flattened onto black: the cut corners would turn black in a JPEG anyway.
         val flat = Bitmap.createBitmap(art.width, art.height, Bitmap.Config.RGB_565)
-        android.graphics.Canvas(flat).apply { drawColor(Color.BLACK); drawBitmap(art, 0f, 0f, null) }
-        return jpeg(flat, 85).also { flat.recycle() }
+        try {
+            android.graphics.Canvas(flat).apply { drawColor(Color.BLACK); drawBitmap(art, 0f, 0f, null) }
+            return jpeg(flat, 85)
+        } finally {
+            flat.recycle()
+            if (picked != null && picked !== app.tile) picked.recycle()
+            if (owned != null && owned !== app.tile) owned.recycle()
+        }
     }
 
-    private fun libraryPicture(pkg: String): Response {
-        val f = IconLibrary.file(pkg) ?: return text(Response.Status.NOT_FOUND, "")
+    /** The library's pictures of an app on this TV, as the full app's PhoneServer.libraryChoices. */
+    private fun libraryChoices(pkg: String, inUse: Boolean) = JSONArray().apply {
+        val on = IconLibrary.chosen(pkg)?.id
+        val borrowed = IconLibrary.borrowed(pkg)
+        IconLibrary.choices(pkg).forEach { c ->
+            put(JSONObject().put("id", c.id).put("by", IconLibrary.credits.optJSONObject(c.by) ?: JSONObject())
+                .put("on", inUse && borrowed == null && c.id == on))
+        }
+        // Another app's picture given to this one, with the app it is from (as the full app).
+        if (borrowed != null && IconLibrary.file(pkg, borrowed.second.id) != null) {
+            val c = borrowed.second
+            put(JSONObject().put("id", c.id).put("from", borrowed.first).put("by", IconLibrary.credits.optJSONObject(c.by) ?: JSONObject())
+                .put("on", inUse && c.id == on))
+        }
+    }
+
+    /** The whole icon library for the phone page's picker (#1486), as the full app. */
+    private fun libraryCatalog(): JSONObject = JSONObject()
+        .put("base", IconLibrary.PICTURES)
+        .put("apps", JSONArray().apply {
+            IconLibrary.catalog().toSortedMap().forEach { (pkg, choices) ->
+                put(JSONObject().put("app", pkg).put("name", IconLibrary.names.optJSONObject(pkg)).put("choices", JSONArray().apply {
+                    choices.forEach { put(JSONObject().put("id", it.id).put("p", it.path)) }
+                }))
+            }
+        })
+
+    private fun libraryPicture(pkg: String, choice: String?): Response {
+        val f = IconLibrary.file(pkg, choice) ?: return text(Response.Status.NOT_FOUND, "")
         val type = if (f.name.endsWith(".png")) "image/png" else "image/jpeg"
         return newFixedLengthResponse(Response.Status.OK, type, f.inputStream(), f.length()).apply { addHeader("Cache-Control", "max-age=600") }
     }
@@ -321,42 +403,136 @@ class PhoneServer private constructor(private val context: Context, private val 
         val files = HashMap<String, String>()
         session.parseBody(files)
         var added = 0
+        var lastId: String? = null
         // NanoHTTPD keeps each part in a temp file; several photos arrive as photo, photo1, photo2...
         files.values.forEach { path ->
             val f = File(path)
-            if (f.exists() && f.length() > 0 && f.inputStream().use { Wallpapers.addPhoto(it) } != null) added++
+            if (f.exists() && f.length() > 0) {
+                val id = f.inputStream().use { Wallpapers.addPhoto(it) }
+                if (id != null) { added++; lastId = id }
+            }
         }
-        if (added > 0) onMain { ops.wallpaperChanged(rebake = false) }
+        if (added > 0) onMain {
+            lastId?.let { Wallpapers.select(it) }
+            ops.wallpaperChanged(rebake = true)
+        }
         return json(state().put("added", added))
     }
 
-    /** One film per request, as in the full app. */
+    /**
+     * One film per request, its bytes as the body and its name in the address. Not through
+     * [IHTTPSession.parseBody]: that writes the body to the cache, copies the file part out again and
+     * maps the whole body into memory, which a 2 GB film on a 32-bit TV cannot afford (#1164).
+     */
     private fun video(session: IHTTPSession): Response {
         val length = session.headers["content-length"]?.toLongOrNull() ?: 0L
-        if (length <= 0 || length > ScreensaverVideos.MAX_FILE_BYTES + 1024 * 1024) return text(Response.Status.BAD_REQUEST, "too large")
-        val files = HashMap<String, String>()
-        session.parseBody(files)
-        val path = files["video"] ?: return text(Response.Status.BAD_REQUEST, "no video")
-        val name = session.parameters["video"]?.firstOrNull().orEmpty()
-        val saved = ScreensaverVideos.add(context, File(path), name) != null
-        return json(state().put("saved", saved))
+        val name = session.parameters["name"]?.firstOrNull().orEmpty()
+        val saved = ScreensaverVideos.receive(context, session.inputStream, length, name) != null
+        // A refused or broken film leaves unread bytes behind; do not read them as the next request.
+        return json(state().put("saved", saved)).apply { if (!saved) closeConnection(true) }
     }
 
     private fun diagnostics(): String = buildString {
         appendLine("Aerial Lite ${runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()}")
         appendLine("Device      ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}), Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
         appendLine("Screen      ${Ui.screenW}x${Ui.screenH}")
+        appendLine("Output      ${OutputDevice.describe(context)}")
         appendLine("Wallpaper   ${Wallpapers.selectedId}  screensaver=${Wallpapers.screensaver.key}  after=${LiteSettings.screensaverMinutes}")
         appendLine("Settings    focus=${LiteSettings.focusStyle.key} one_row=${LiteSettings.oneRowHome} columns=${LiteSettings.homeColumns} peek=${LiteSettings.peekNextRow} plate=${LiteSettings.homePlate} names=${LiteSettings.showAllNames} effects=${LiteSettings.effects.key} boot_app=${LiteSettings.bootApp}")
         appendLine("Apps        ${loaded().size}")
     }
 
     // NanoHTTPD writes the whole body to the cache before we see it; keep a stray upload from filling the TV.
-    private fun tooLarge(session: IHTTPSession): Boolean = (session.headers["content-length"]?.toLongOrNull() ?: 0L) > MAX_UPLOAD
+    private fun tooLarge(session: IHTTPSession, limit: Long = MAX_UPLOAD): Boolean {
+        val te = session.headers["transfer-encoding"].orEmpty()
+        if (te.contains("chunked", ignoreCase = true)) return true
+        val raw = session.headers["content-length"] ?: return false
+        val len = raw.trim().toLongOrNull() ?: return true
+        return len < 0L || len > limit
+    }
 
     private fun form(session: IHTTPSession): Map<String, String> {
+        if (tooLarge(session, 64L * 1024)) error("form body too large")
         session.parseBody(HashMap())
         return session.parameters.mapValues { it.value.firstOrNull().orEmpty() }
+    }
+
+    /** As the full app: five wrong PINs in a row and none is taken for a minute. */
+    @Synchronized
+    private fun pinOk(pin: String?): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (pin.isNullOrEmpty() || now < pinRestUntil) return false
+        if (LiteSettings.pinMatches(pin)) { pinMisses = 0; return true }
+        if (++pinMisses >= 5) { pinMisses = 0; pinRestUntil = now + 60_000L }
+        return false
+    }
+    private var pinMisses = 0
+    private var pinRestUntil = 0L
+
+    private fun escapeHtml(text: String): String = buildString(text.length) {
+        for (ch in text) when (ch) {
+            '&' -> append("&amp;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '"' -> append("&quot;")
+            '\'' -> append("&#39;")
+            else -> append(ch)
+        }
+    }
+
+    private fun kidsState(): JSONObject {
+        val now = System.currentTimeMillis()
+        return JSONObject()
+            .put("enabled", Kids.enabled)
+            .put("active", Kids.active)
+            .put("kind", Kids.kind.key)
+            .put("pinSet", LiteSettings.pinSet)
+            .put("pinArrows", LiteSettings.pinArrows)
+            .put("usedMin", Kids.usage.usedMs / 60_000L)
+            .put("limitMin", Kids.limitToday(now))
+            .put("allowUntil", Kids.usage.allowUntil.takeIf { it > now } ?: 0L)
+            .put("lock", when (Kids.lock) { is KidsLock.Break -> "break"; KidsLock.DayUsed -> "day"; KidsLock.Late -> "late"; null -> "" })
+            .put("startMinute", Kids.rules.startMinute)
+            .put("endMinute", Kids.rules.endMinute)
+            // The whole setup, for the page's editor, as in the full app.
+            .put("blockOthers", Kids.blockOthers)
+            .put("guard", false)
+            .put("weekdayMinutes", Kids.rules.weekdayMinutes)
+            .put("weekendMinutes", Kids.rules.weekendMinutes)
+            .put("breakEvery", Kids.rules.breakEvery)
+            .put("breakMinutes", Kids.rules.breakMinutes)
+            .put("allowed", JSONArray(Kids.allowed))
+            .put("candidates", JSONArray().apply {
+                ops.kidsCandidates().forEach { put(JSONObject().put("key", it.key).put("label", it.label).put("source", false)) }
+            })
+    }
+
+    /** The full app's PhoneServer.kidsConfig: the mode set up from the phone, all of it valid or nothing. */
+    private fun kidsConfig(f: Map<String, String>): Response {
+        fun int(key: String, default: Int) = f[key]?.trim()?.toIntOrNull() ?: default
+        val ok = onMain {
+            val current = Kids.rules
+            val rules = KidsRules(
+                int("weekday", current.weekdayMinutes), int("weekend", current.weekendMinutes),
+                int("start", current.startMinute), int("end", current.endMinute),
+                int("breakEvery", current.breakEvery), int("breakMinutes", current.breakMinutes),
+            )
+            val known = ops.kidsCandidates().mapTo(HashSet()) { it.key }
+            val allowed = f["allowed"]?.split('\n')?.map { it.trim() }?.filter { it in known }?.distinct() ?: Kids.allowed
+            val on = f["enabled"]?.let { it == "1" } ?: Kids.enabled
+            if (!rules.valid || (on && allowed.isEmpty())) return@onMain false
+            f["kind"]?.let { Kids.chooseKind(KidsKind.of(it)) }
+            f["block"]?.let { Kids.chooseBlockOthers(it == "1") }
+            Kids.chooseRules(rules)
+            Kids.chooseAllowed(allowed)
+            if (on != Kids.enabled) {
+                Kids.chooseEnabled(on)
+                if (on) Kids.start()
+            }
+            Kids.changedElsewhere()
+            true
+        }
+        return json(state().put("saved", ok))
     }
 
     private fun json(o: JSONObject) = newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", o.toString())

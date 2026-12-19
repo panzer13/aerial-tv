@@ -69,12 +69,64 @@ class ScreensaverVideosTest {
     }
 
     @Test
-    fun totalQuotaDoesNotEvictExistingFilms() {
-        repeat(3) { stored(it.toString().padStart(32, '0'), 160L * 1024 * 1024) }
-        val extra = upload()
-        RandomAccessFile(extra, "rw").use { it.setLength(40L * 1024 * 1024) }
-        assertNull(ScreensaverVideos.add(context, extra, "one-more.mp4"))
-        assertEquals(3, ScreensaverVideos.all(context).size)
+    fun aFullLibraryHasNoRoomAndDoesNotEvictExistingFilms() {
+        repeat(64) { stored(it.toString().padStart(32, '0')) }
+        assertEquals(0L, ScreensaverVideos.room(context))
+        assertNull(ScreensaverVideos.add(context, upload(), "one-more.mp4"))
+        assertEquals(64, ScreensaverVideos.all(context).size)
+    }
+
+    @Test
+    fun roomLeavesHalfTheFreeSpaceAndNeverPassesTheFileCap() {
+        val free = File(context.filesDir, "screensaver-videos").apply { mkdirs() }.usableSpace
+        val room = ScreensaverVideos.room(context)
+        assertTrue(room <= free / 2 && room <= ScreensaverVideos.MAX_FILE_BYTES)
+    }
+
+    @Test
+    fun aStreamingUploadOwnsTheLastSlotUntilItFails() {
+        repeat(63) { stored(it.toString().padStart(32, '0')) }
+        val first = object : java.io.ByteArrayInputStream(ByteArray(0)) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                // A second request arrives before the first has written anything.
+                assertEquals(0L, ScreensaverVideos.room(context))
+                val second = ByteArray(10).inputStream()
+                assertNull(ScreensaverVideos.receive(context, second, 10, "second.mp4"))
+                assertEquals(10, second.available())
+                return -1
+            }
+        }
+        assertNull(ScreensaverVideos.receive(context, first, 10, "first.mp4"))
+        assertTrue(ScreensaverVideos.room(context) >= 10)
+        assertEquals(63, ScreensaverVideos.all(context).size)
+        assertFalse(root.listFiles().orEmpty().any { it.name.startsWith("import-") })
+    }
+
+    @Test
+    fun cleanupDoesNotDeleteAnActiveStreamWhenTheClockJumps() {
+        val first = object : java.io.ByteArrayInputStream(ByteArray(0)) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val part = root.listFiles()!!.single { it.name.endsWith(".part") }
+                assertTrue(part.setLastModified(1000))
+                val empty = File.createTempFile("empty", ".mp4", context.cacheDir)
+                assertNull(ScreensaverVideos.add(context, empty, "empty.mp4"))
+                assertTrue(part.isFile)
+                return -1
+            }
+        }
+        assertNull(ScreensaverVideos.receive(context, first, 10, "first.mp4"))
+        assertFalse(root.listFiles().orEmpty().any { it.name.startsWith("import-") })
+    }
+
+    @Test
+    fun brokenOrOversizedStreamsLeaveNothingBehind() {
+        val short = "short".toByteArray().inputStream()
+        assertNull(ScreensaverVideos.receive(context, short, 100, "cut.mp4"))
+        val unread = "never read".toByteArray().inputStream()
+        assertNull(ScreensaverVideos.receive(context, unread, ScreensaverVideos.MAX_FILE_BYTES + 1, "huge.mp4"))
+        assertEquals(10, unread.available())
+        assertTrue(ScreensaverVideos.all(context).isEmpty())
+        assertFalse(root.listFiles().orEmpty().any { it.name.startsWith("import-") })
     }
 
     @Test

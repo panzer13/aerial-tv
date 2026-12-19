@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -36,11 +37,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import app.orchard.tv.MainActivity
@@ -52,6 +56,7 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.orchard.tv.ui.components.FilmSlot
+import app.orchard.tv.ui.components.frozenDisplay
 import app.orchard.tv.apps.AppEntry
 import app.orchard.tv.system.DiagLog
 import app.orchard.tv.ui.components.Dissolve
@@ -117,6 +122,10 @@ fun Screensaver(visible: Boolean, apps: List<AppEntry>, now: LocalDateTime, skip
         if (visible) held.value = carry
         when (val carried = held.value) {
             is SaverCarry.Film -> { FilmCarry(carried.film, now, skips.steps); return@AnimatedVisibility }
+            is SaverCarry.Video -> {
+                LaunchedEffect(skips.steps) { skips.steps.collect { carried.film.skip(it) } }
+                return@AnimatedVisibility
+            }
             is SaverCarry.Still -> { PhotoSaver(now, skips.steps, carried.wallpaper, carried); return@AnimatedVisibility }
             null -> Unit
         }
@@ -133,8 +142,8 @@ fun Screensaver(visible: Boolean, apps: List<AppEntry>, now: LocalDateTime, skip
                     },
                 )
                 ScreensaverMode.Photos -> PhotoSaver(now, skips.steps, remember { Wallpapers.screensaverPicture() })
-                ScreensaverMode.Clock, ScreensaverMode.System -> ClockSaver(apps, now)
-                ScreensaverMode.Videos -> if (videosFailed) PhotoSaver(now, skips.steps) else VideoSaver(skips.steps, onUnavailable = { videosFailed = true })
+                ScreensaverMode.Clock, ScreensaverMode.System, ScreensaverMode.Sleep -> ClockSaver(apps, now)
+                ScreensaverMode.Videos -> if (videosFailed) PhotoSaver(now, skips.steps) else VideoSaver(skips.steps, leaving = !visible, onUnavailable = { videosFailed = true })
             }
         }
     }
@@ -165,6 +174,9 @@ class ScreensaverSkips {
 sealed interface SaverCarry {
     /** The aerial wallpaper's film, moving on behind Home. */
     class Film(val film: LiveFilm) : SaverCarry
+
+    /** The owner's video wallpaper, moving on behind Home as the screensaver of their videos. */
+    class Video(val film: HomeVideo) : SaverCarry
 
     /** The wallpaper's picture, drawing in behind Home (HomeBackground) as the photos' first. */
     class Still(val wallpaper: app.orchard.tv.wallpaper.Wallpaper) : SaverCarry {
@@ -211,6 +223,18 @@ fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDrawingIn(image: ImageB
     }
 }
 
+/**
+ * Whether Home's screensaver carries the wallpaper's own player on rather than starting one of its
+ * own: aerials over the aerial wallpaper in its format (not Dolby Vision chosen by hand, which the
+ * wallpaper does not play), or the owner's videos over their video wallpaper. Then neither a new
+ * player in Home nor the system's dream (a new window, TCL MT5879) comes between them.
+ */
+fun saverCarriesWallpaper(context: android.content.Context): Boolean = when {
+    Wallpapers.selectedId == Wallpapers.LIVE -> Wallpapers.screensaver == ScreensaverMode.Aerial && AerialFormats.screensaverCarriesWallpaper(context)
+    Wallpapers.isVideo() -> Wallpapers.screensaver == ScreensaverMode.Videos
+    else -> false
+}
+
 /** Where a screensaver of aerials starts when it cannot carry Home's player on (AerialDream). */
 object AerialStart {
     /**
@@ -243,6 +267,8 @@ object AerialStart {
             else live?.spot()?.let { (id, at) -> id to at + if (live.moving) leadMs else 0L } ?: Wallpapers.liveSpot() ?: return
         val film = Aerials.all(context).firstOrNull { it.id == id } ?: return
         AerialStream.prepareStart(context, film, quality, aerialsOverHttp, at)
+        // And the frame it starts on, as Home's picture to come back on (issue #1238).
+        if (Wallpapers.selectedId == Wallpapers.LIVE) SaverFrames.prepareAhead(context, id, at)
     }
 
     /** A screensaver of aerials of its own is up (Home's or the dream): it moves the wallpaper's spot on. */
@@ -296,7 +322,7 @@ private fun labelShade(): ImageBitmap {
     return out.asImageBitmap()
 }
 
-/** Place name bottom-left, time top-right: how tvOS labels its screensaver. */
+/** Place name bottom-left, time top-right: how tvOS labels its screensaver. Each can be turned off in Personalize. */
 @Composable
 private fun Labels(
     caption: String?,
@@ -306,9 +332,11 @@ private fun Labels(
     shade: Boolean = true,
 ) {
     // Fades in where Home's own clock has moved to, as the photos cover it.
-    val time by animateFloatAsState(if (showTime) 1f else 0f, tween(2000), label = "time")
+    val timeState = animateFloatAsState(if (showTime) 1f else 0f, tween(2000), label = "time")
+    val showClock by remember { derivedStateOf { timeState.value > 0f } }
     Box(Modifier.fillMaxSize()) {
-        if (shade) Canvas(Modifier.fillMaxSize().diagLayer("shade")) {
+        // Both words turned off in Personalize: nothing to read, so no shade either.
+        if (shade && (AerialSettings.screensaverClock || AerialSettings.screensaverCaption)) Canvas(Modifier.fillMaxSize().diagLayer("shade")) {
             val shade = labelShadeImage
             // Just enough shade under the text to read it over bright sky or snow. Only its two
             // bands: the clear middle would cost the GPU as much to fill (Lite's SaverView.Shade).
@@ -324,24 +352,39 @@ private fun Labels(
             )
         }
         val drift = saverDrift(now)
-        if (time > 0f && AerialSettings.screensaverClock) BasicText(
+        // Laid out at Home's size and scaled up, as Home's own clock is when it is carried here
+        // (HomeChrome's toSaverClock): laid out at the large size, the digits' advances came out
+        // wider than in the carried one, and the spacing grew when this clock took over with the
+        // first photo (Google TV, Android 14, issue #1646). With the large clock on Home, its own
+        // cut and tracking (Type.Clock), laid out at 104sp: in the small clock's open tracking the
+        // digits still spread apart a minute in on 2.15, when the first photo came (the reporter's
+        // photos, same TV).
+        val large = AerialSettings.largeClock
+        val laidOut = if (large) Type.Clock.fontSize else Type.Title.fontSize
+        if (showClock && AerialSettings.screensaverClock) BasicText(
             timeText(now),
-            style = SaverClockStyle,
+            style = if (large) Type.Clock.copy(color = SaverClockStyle.color) else SaverClockStyle.copy(fontSize = laidOut),
             modifier = Modifier
                 .align(if (AerialSettings.clockRight) Alignment.TopEnd else Alignment.TopStart)
                 .padding(top = SaverClockTop, start = SaverClockSide, end = SaverClockSide)
                 .graphicsLayer {
-                    alpha = time
-                    translationX = drift.x.toPx()
-                    translationY = drift.y.toPx()
+                    val s = SaverClockStyle.fontSize.toPx() / laidOut.toPx()
+                    val d = drift()
+                    transformOrigin = TransformOrigin(if (AerialSettings.clockRight) 1f else 0f, 0f)
+                    scaleX = s
+                    scaleY = s
+                    alpha = timeState.value
+                    translationX = d.x.toPx()
+                    translationY = d.y.toPx()
                 },
         )
-        AnimatedContent(
+        // Turned off in Personalize: the place name goes at once, mid-film too.
+        if (AerialSettings.screensaverCaption) AnimatedContent(
             targetState = caption.orEmpty(),
             // One after the other: two names fading across each other in the same place smeared.
             transitionSpec = { fadeIn(tween(600, delayMillis = 400, easing = Motion.EaseOut)) togetherWith fadeOut(tween(400, easing = Motion.EaseOut)) },
             modifier = Modifier.align(Alignment.BottomStart).padding(start = 56.dp, bottom = 44.dp)
-                .graphicsLayer { translationX = drift.x.toPx(); translationY = -drift.y.toPx() },
+                .graphicsLayer { val d = drift(); translationX = d.x.toPx(); translationY = -d.y.toPx() },
             label = "caption",
         ) { text ->
             BasicText(
@@ -364,13 +407,13 @@ private fun Labels(
  * issue #416). Too little to read as movement; the clock screensaver moves its clock by itself.
  */
 @Composable
-internal fun saverDrift(now: LocalDateTime): DpOffset {
+internal fun saverDrift(now: LocalDateTime): () -> DpOffset {
     val slot = now.toLocalDate().toEpochDay() * 720 + (now.hour * 60 + now.minute) / 2
     val rnd = remember(slot) { Random(slot) }
     val target = remember(slot) { DpOffset(SaverDriftX * (rnd.nextFloat() * 2 - 1), SaverDriftY * (rnd.nextFloat() * 2 - 1)) }
-    val x by animateDpAsState(target.x, tween(6000, easing = Motion.EaseInOut), label = "drift-x")
-    val y by animateDpAsState(target.y, tween(6000, easing = Motion.EaseInOut), label = "drift-y")
-    return DpOffset(x, y)
+    val x = animateDpAsState(target.x, tween(6000, easing = Motion.EaseInOut), label = "drift-x")
+    val y = animateDpAsState(target.y, tween(6000, easing = Motion.EaseInOut), label = "drift-y")
+    return remember(x, y) { { DpOffset(x.value, y.value) } }
 }
 
 private val SaverDriftX = 24.dp
@@ -382,12 +425,14 @@ internal val SaverClockTop = 40.dp
 internal val SaverClockSide = 56.dp
 
 /**
- * Before Android 7.0 network_security_config is ignored, so Apple Root CA is never trusted and
- * HTTPS to Apple's video host always fails, but only after the player has retried for about half a
- * minute (34 s on TCL 75S365C). Those versions start on HTTP. From 7.0 on this is set for the rest of
- * the process once a film fails over HTTPS.
+ * Retain the HTTP retry on Android 7+. On Android 5 and 6, AerialStream uses HTTPS with its own
+ * Apple root because the system ignores network_security_config and Apple can redirect HTTP to HTTPS.
  */
-private var aerialsOverHttp by mutableStateOf(Build.VERSION.SDK_INT < Build.VERSION_CODES.N)
+private var aerialsOverHttp by mutableStateOf(false)
+
+/** Whether [error] comes from TLS: a handshake or a certificate the TV would not accept. */
+internal fun tlsFailure(error: Throwable): Boolean =
+    generateSequence(error) { it.cause }.take(8).any { it is javax.net.ssl.SSLException || it is java.security.cert.CertificateException }
 
 /**
  * The quality a decoder gave up on, for the rest of the process: the screensaver then starts one
@@ -524,11 +569,18 @@ private fun AerialSaver(
                     attempt++
                     return
                 }
-                // Apple's video host chains to Apple Root CA, which Android does not ship. From 7.0 on
-                // network_security_config trusts it for this host; 5.0 and 6.0 ignore that file and
-                // start on HTTP. The same files are served over plain HTTP; try that before giving up.
-                if (!aerialsOverHttp) {
+                // HTTP only for a failure of HTTPS itself (a TV with an old clock or root store).
+                // Any other error once had the whole process switch for good, and Apple now
+                // answers HTTP with a redirect to HTTPS that the player does not follow across
+                // schemes: every film after that failed with 302 and the screensaver was left on
+                // a still (Sony KD-65X8588G, Android 10, issue #2003). Back to HTTPS on that.
+                if (!aerialsOverHttp && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && tlsFailure(error)) {
                     aerialsOverHttp = true
+                    DiagLog.i("aerials over HTTP after ${error.errorCodeName}")
+                    load(player.currentMediaItemIndex)
+                } else if (aerialsOverHttp && error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+                    aerialsOverHttp = false
+                    DiagLog.i("aerials back over HTTPS after ${error.errorCodeName}")
                     load(player.currentMediaItemIndex)
                 } else {
                     failures++
@@ -650,7 +702,9 @@ private fun PhotoSaver(
         if (pool.isEmpty()) return@LaunchedEffect
         if (carried == null || slide != 0) {
             val wp = pool[slide.mod(pool.size)]
-            val bmp = withContext(Dispatchers.Default) { Wallpapers.picture(wp, Wallpapers.screenW, Wallpapers.screenH)?.asImageBitmap() }
+            val bmp = withContext(Dispatchers.Default) {
+                Wallpapers.saverPicture(wp, Wallpapers.screenW, Wallpapers.screenH)?.frozenDisplay()?.asImageBitmap()
+            }
             if (bmp != null) image = slide to bmp
         }
         delay(18_000)
@@ -670,18 +724,21 @@ private fun PhotoSaver(
     // Each photo fades in over the last, which stays whole beneath it (no dip to black mid-way).
     Dissolve(targetState = image, durationMs = 2000, easing = LinearEasing, label = "photo") { current ->
         if (current != null) {
-            // Ken Burns: a slow push in, alternating direction slide to slide.
+            // Ken Burns: a slow push in, alternating direction slide to slide. Skipped on Lite
+            // devices (AerialSettings.lite) where continuous 60 fps full-screen scaling heats up
+            // weak GPUs during an idle screensaver.
             val push = remember { Animatable(0f) }
-            LaunchedEffect(Unit) { if (!reduced) push.animateTo(1f, tween(20_000, easing = LinearEasing)) }
+            LaunchedEffect(Unit) { if (!reduced && !AerialSettings.lite) push.animateTo(1f, tween(20_000, easing = LinearEasing)) }
             val dir = if (current.first.mod(2) == 0) 1f else -1f
             Canvas(
-                Modifier.fillMaxSize().graphicsLayer {
+                Modifier.fillMaxSize().clipToBounds().graphicsLayer {
                     val s = 1.04f + 0.08f * push.value
                     scaleX = s; scaleY = s
                     translationX = dir * (push.value - 0.5f) * 40.dp.toPx()
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
                 },
             ) {
-                drawImage(current.second, dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()), filterQuality = FilterQuality.Medium)
+                drawImage(current.second, dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()), filterQuality = FilterQuality.Low)
             }
         }
     }
