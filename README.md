@@ -277,6 +277,7 @@ curl -fsSL https://aerial.qust.me/install.sh | TV=192.168.1.20 bash -s restore
 | 乐视 | 超4 X55（f608） | Android 6 | ✅ 安装、开机自启、主页键接管；切到别的应用约 4 秒后被强停、返回先回原桌面约 4 秒；开机有固件原生广告（[笔记](docs/devices/letv-x4-55.md)、[#510](https://github.com/pengchujin/aerial-tv/issues/510)） |
 | 乐视 | 超3 X65（X65-168CQ） | Android 5.0.1 | ⚠️ 能装能显示；按主页键时系统会强杀第三方桌面，接管不稳定（[笔记](docs/devices/letv-x3-65.md)） |
 | 乐视 | C1S 机顶盒（刷 c1s v3.0.35s 精简固件） | Android 4.x | ✅ Aerial Lite 装得上；原厂固件打不开 ADB，要刷开了 ADB 的固件（[#1554](https://github.com/pengchujin/aerial-tv/issues/1554)） |
+| 乐视 | S50 Air（mstarnapoli） | Android 4.3 | ✅ Aerial Lite 1.53：主页键、断电重启、待机唤醒、信号源、屏保都正常；直接装时设不成默认桌面，报告人改了固件才行；控制中心的音量和亮度无效（[#2141](https://github.com/pengchujin/aerial-tv/issues/2141)） |
 | 海信 / Vidda | VIDAA 各型号 | Android 5–14 | ⚠️ 主页键能接管，开机多数先进聚好看；VIDAA C1 投影接管不了（[笔记](docs/devices/hisense-vidaa.md)） |
 | 海信 | 27GX 显示器（MT9655） | Android 14 | ✅ 开 ADB 要先在工厂菜单里把 To Fac 设成 M；界面按 1080p 绘制（[#1466](https://github.com/pengchujin/aerial-tv/issues/1466) [#1461](https://github.com/pengchujin/aerial-tv/issues/1461)） |
 | 海信 | 65E52D | Android 8 | ✅ 开机直接进 Aerial（[#672](https://github.com/pengchujin/aerial-tv/issues/672)） |
@@ -307,6 +308,7 @@ curl -fsSL https://aerial.qust.me/install.sh | TV=192.168.1.20 bash -s restore
 | 长虹 | 75T50H（ZH120） | Android 12 | ⚠️ 报告人把 `persist.sys.default_launcher` 设成 Aerial（和 65D6SMini 同一个长虹属性），主页键、待机唤醒、音量亮度、航拍屏保正常；断电重启后不是 Aerial，信号源切换不正常（[#1991](https://github.com/pengchujin/aerial-tv/issues/1991)） |
 | 荣耀 | 荣耀盒子 Pro（HiTV-M1，bigfish） | Android 5.1.1 | ⚠️ 固件在待机和按主页键时强停 Aerial、解绑守护；报告人把 `boot_app_mode` 设成 `boot_launcher`、`boot_app_componentname` 设成 Aerial，并开 `guard_off_in_standby` 后，开机直接进 Aerial、主页键回 Aerial，唤醒先放约 4 秒广告，约 8 秒后回 Aerial（[#2039](https://github.com/pengchujin/aerial-tv/issues/2039)） |
 | 创维数字 | Q5044（cupid-p2） | Android 10 | ✅ 守护接管，主页键（含从系统设置）回 Aerial，断电复电、重启后回 Aerial；待机唤醒没测完，没有信号源（[#2019](https://github.com/pengchujin/aerial-tv/issues/2019)） |
+| OPPO | S1（`OPPOCNM950`，MT9950） | Android 9 | ✅ 直接装 guard 版，主页键、屏保正常；固件不让装 standard 版。不要照 K9 的办法改包名（[#664](https://github.com/pengchujin/aerial-tv/issues/664)） |
 | OPPO | K9 | Android 9 | ⚠️ 要改包名才能装（[笔记](docs/devices/oppo-coloros-tv.md)） |
 | 极米 | RS20 Pro Max（XGIMI TV DOHKO，horse_popular） | Android 14 | ✅ guard 守护接管，主页键、待机唤醒、重启都回 Aerial，1.98 起 HDMI 1 / 2 一次点击直达；重启后固件收回悬浮窗授权，不影响开机进 Aerial；信号源当壁纸拿不到画面（固件只给自家播放器推流）（[#1483](https://github.com/pengchujin/aerial-tv/issues/1483)） |
 | 极米 | Z9X 4K 高亮版（goat_elegant） | Android 13 | ⚠️ 1.76 有限实测：初次显示、UID app-op 与重启前台恢复；启动画面和待机仍待验（[笔记](docs/devices/xgimi-z9x-4k.md)） |
