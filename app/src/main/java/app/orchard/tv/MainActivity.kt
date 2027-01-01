@@ -68,6 +68,7 @@ import app.orchard.tv.ui.home.FilmAfterInput
 import app.orchard.tv.ui.home.HomeScreen
 import app.orchard.tv.ui.home.AerialStart
 import app.orchard.tv.ui.home.LiveFilm
+import app.orchard.tv.ui.home.saverCarriesPicture
 import app.orchard.tv.ui.home.saverCarriesWallpaper
 import app.orchard.tv.ui.home.asFocusedTile
 import app.orchard.tv.ui.theme.LocalReducedMotion
@@ -87,7 +88,9 @@ import app.orchard.tv.system.DiagLog
 import app.orchard.tv.system.FrameStats
 import app.orchard.tv.system.DroidlogicTvControl
 import app.orchard.tv.system.HisiliconTpvSources
+import app.orchard.tv.system.MstarSources
 import app.orchard.tv.wallpaper.AerialFormats
+import app.orchard.tv.wallpaper.HdrStills
 import app.orchard.tv.wallpaper.ScreensaverMode
 import app.orchard.tv.system.SystemScreensaver
 import app.orchard.tv.system.WhaleyBoot
@@ -104,6 +107,7 @@ import app.orchard.tv.system.HomeReopen
 import app.orchard.tv.system.LatePress
 import app.orchard.tv.system.LaunchFallback
 import app.orchard.tv.system.recentsPackage
+import app.orchard.tv.system.offFromApp
 import app.orchard.tv.system.returnsFromRecents
 import app.orchard.tv.system.settingsLaunchIntent
 import app.orchard.tv.update.SelfCompile
@@ -485,8 +489,10 @@ class MainActivity : ComponentActivity() {
                 if (realStarted) {
                     vm.screenOff = true
                     // Switched off in an app: the next evening starts at the top row, not on that
-                    // app's tile, which may be far down the grid (issue #2154).
-                    if (openedAppSinceHome) vm.homeResetPending = true
+                    // app's tile, which may be far down the grid (issue #2154). The power key may
+                    // go Home first and put the screen out after it (Hisense VIDAA_TV T963D4,
+                    // Android 11, issue #2172, the reporter's log), so a moment ago counts too.
+                    if (offFromApp(openedAppSinceHome, backFromAppAt, screenOffAt)) vm.homeResetPending = true
                 }
                 return
             }
@@ -816,7 +822,19 @@ class MainActivity : ComponentActivity() {
         // A parent who left Kids mode has walked away.
         Restricted.rearm()
         if (Wallpapers.screensaver == ScreensaverMode.System) {
-            if (asked && !SystemScreensaver.startFirmware(this)) DiagLog.i("no system screensaver to start")
+            if (!asked) return
+            if (!firmwareSaverFails && SystemScreensaver.startFirmware(this)) {
+                // Only a dream can fail to show without a word; Xiaomi's is an app that opens.
+                if (!SystemScreensaver.firmwareIsApp(this)) {
+                    firmwareSaverAsked = true
+                    dreamAskedAt = SystemClock.uptimeMillis()
+                }
+                return
+            }
+            // Nothing of the TV's own to show: Back did nothing at all there (Hisense E7K, MT9653,
+            // Android 11, issue #2184: the dream set is Google's clock, and none ever comes up).
+            DiagLog.i("no system screensaver to start; Aerial's clock instead")
+            showOwnScreensaver()
             return
         }
         // Standby instead of a screensaver (issue #1436), on the timer only: Back must not put the
@@ -829,20 +847,34 @@ class MainActivity : ComponentActivity() {
         // carries the wallpaper's film on, the same player in the same format, so there is no black
         // between them; the dream would be a new player in a new window, and showed black even in
         // 4K (TCL MT5879). Not with Dolby Vision chosen by hand, which the wallpaper does not play.
-        val carry = saverCarriesWallpaper(this)
+        // Photos over a picture wallpaper the same way, from the picture Home already shows.
+        val carry = saverCarriesWallpaper(this) || saverCarriesPicture()
         if (!carry && !dreamFails(this) && SystemScreensaver.isAerials(this)) {
             // The dream's film needs the decoder the wallpaper's holds: TCL MT5879 failed Dolby
             // Vision beside it and the dream fell back to 4K HEVC.
             LiveFilm.onHome?.letDecoderGo()
             if (SystemScreensaver.startDream(this)) {
                 DiagLog.i("screensaver starts as the system's dream")
+                firmwareSaverAsked = false
                 dreamAskedAt = SystemClock.uptimeMillis()
                 SystemScreensaver.noteDreamAsked()
                 return
             }
             LiveFilm.onHome?.goOn()
         }
+        showOwnScreensaver()
+    }
+
+    /** "System" chosen and Back started the firmware's screensaver, which dreamCheck looks after. */
+    private var firmwareSaverAsked = false
+
+    /** It did not show: for the rest of the process Back shows Aerial's clock. */
+    private var firmwareSaverFails = false
+
+    /** Home's own screensaver; with "System" chosen, the clock. */
+    private fun showOwnScreensaver() {
         DiagLog.i("screensaver starts (${Wallpapers.screensaver})")
+        HdrStills.homeSaver = true
         vm.screensaverVisible = true
         SelfCompile.onScreensaver { vm.screensaverVisible }
         // Holding the screen on keeps the firmware's screensaver from starting over ours. After a
@@ -868,6 +900,13 @@ class MainActivity : ComponentActivity() {
         // Shown: whether it came in time is for its first frame to say (dreamShowedAfter).
         if (!vm.resumed || !hasWindowFocus()) return@Runnable
         SystemScreensaver.forgetDreamAsked()
+        if (firmwareSaverAsked) {
+            firmwareSaverAsked = false
+            firmwareSaverFails = true
+            DiagLog.i("the system's screensaver did not show; Aerial's clock instead")
+            showOwnScreensaver()
+            return@Runnable
+        }
         noteDreamFails(this)
         DiagLog.i("the system's dream did not show; Aerial's own screensaver instead")
         LiveFilm.onHome?.goOn()
@@ -889,10 +928,12 @@ class MainActivity : ComponentActivity() {
     /** An app (or the stock launcher) was opened from the grid and Home has not been pressed since. */
     private var openedAppSinceHome = false
         set(value) {
+            if (field && !value) backFromAppAt = SystemClock.uptimeMillis()
             field = value
             if (value) openedAppAt = SystemClock.uptimeMillis()
         }
     private var openedAppAt = Long.MIN_VALUE / 2
+    private var backFromAppAt = Long.MIN_VALUE / 2
 
     private fun restartIdleTimer() {
         vm.lastInputAt = SystemClock.uptimeMillis()
@@ -967,6 +1008,7 @@ class MainActivity : ComponentActivity() {
 
     private fun hideScreensaver() {
         if (vm.screensaverVisible) DiagLog.i("screensaver ends")
+        HdrStills.homeSaver = false
         vm.screensaverVisible = false
         idleHandler.removeCallbacks(releaseScreen)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1436,6 +1478,7 @@ class MainActivity : ComponentActivity() {
     private fun open(intent: Intent) {
         FilmAfterInput.noteOpened(this, intent)
         if (HisiliconTpvSources.open(this, intent)) return
+        if (MstarSources.open(this, intent)) return
         if (intent.hasExtra("inputSrc")) allowInputThroughHome(intent)
         // Older Konka: the input first, then its page, which only shows what is on (issue #710).
         if (KonkaSources.needsSwitch(intent)) {

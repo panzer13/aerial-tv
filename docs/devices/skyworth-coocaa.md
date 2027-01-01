@@ -18,6 +18,8 @@
 | 松下 TH-55HX560C（创维代工，天赐系统，GX580C，m7221） | Android 8.0 | 主页键、返回都能回 Aerial；`TvInputManager` 一个信号源都没有，控制中心显示「没有可用的信号源」。还不知道天赐切信号源的接口 | #370 |
 | 8R134 / 8R145、K3 Pro 等 | Android 11 | 见 #43、#155：开机先进自家桌面，切信号源时经过 `com.tianci.tv/.SkyLauncher` | #43、#155 |
 | 1AA46_V58FP（酷开） | Android 9 | 默认开机 `Boot Denial: startProcessLocked()` 拦 Aerial 自启且重置 `accessibility_enabled=0`；报告人实测在电视「设置 → 应用 → 应用启动管理」中把 Aerial 设为「允许后台自启动 / 保持后台运行」（不要选「不处理」）后，开机 0 次拦截、`accessibility_enabled=1`，冷启动直达 Aerial | [#1891](https://github.com/pengchujin/aerial-tv/issues/1891) |
+| 1AA49_V58FP（T963，t5fl，固件 20260116） | Android 9 | 和上一行同一个机芯（`skyT963_1AA46`）、同样的 `Boot Denial`：开机和待机唤醒后停在酷开桌面，无障碍被清空；守护活着时实体遥控器的主页键能回 Aerial。「应用启动管理」有没有用还在等报告人试 | [#2169](https://github.com/pengchujin/aerial-tv/issues/2169) |
+| 飞利浦 4H823_Z7HF1（酷开系统，Hi3751V660 / huanglong） | Android 12 | HOME 角色能给 Aerial，主页键可用；冷开机第一屏是 `com.tianci.movieplatform`，之后 `com.tianci.appstore` 等来回切，105 秒时 `enabled_accessibility_services` 仍是 null；打开一次 Aerial 后守护自己恢复。开机那段的日志还没有，已请报告人试「应用启动管理」（同 #1891） | [#2193](https://github.com/pengchujin/aerial-tv/issues/2193) |
 
 ## 创维 / 酷开 K3 7T634_P3H（mt9633 / mt9952，Android 13）：1.87 复测（2026-11-08，#864）
 
@@ -76,6 +78,7 @@ root 后把 `/system/pcfg/<型号目录>/config/general_config.xml` 里的 `DEFA
 8R134_A7D（固件 `RP1A.200720.011` / `eng.www-da.20231205.132148`，Android 11，SELinux **permissive**）开机先出酷开桌面 3–6 秒。报告人查到原因：`services.jar` 在解析 HOME 之前按 `/system/ccos/etc/bootintent.xml` 选开机首页，其中 `modelhome` 一项在 `persist.service.model.pkg` / `persist.service.model.cls` 都非空时直接启动它们指向的组件；`com.tianci.system` 每次开机约 24 秒时把这两个属性清空。
 
 - 手动 `setprop` 这两个属性只管下一次开机。报告人的改法是 Aerial 每次开机后 30 秒用 `/system/bin/setprop` 写回（只在 bootintent.xml 有这一项时；enforcing 的固件写不进去），实测断电、重启都直接进 Aerial。
+- 8R723_A6FU（titanite，rtk2886，Android 13，#2181，报告人用的是别的分支 HaloTV）也一样：`/system/etc/bootintent.xml` 有 `modelhome`，写属性后只有下一次开机直达。另外 `persist.service.starthomepage` 要是 `1`，写成包名会让开机弹出信号源界面。
 - 没有合进 Aerial：要由 App 写固件的开机属性，卸载 Aerial 后下一次开机会指向不存在的组件，固件怎么处理没验证；`restore.sh` 也还不会清这两个属性。要不要做由户主决定。
 
 ## titanite 的 standard 任务：图层一直隐藏（8R734_A7HP，2026-10-30，户主实测）
@@ -319,8 +322,22 @@ Aerial 是默认桌面、守护绑定，主页键正常；但重启后一分钟�
 - 冷启动和主页键正常；待机后唤醒先闪 3–5 秒原桌面（`com.skyworth.launcher`）。报告人的日志里，待机后 Aerial 的进程已经没了、守护也被关掉，唤醒时进程重新起来约 0.5 秒后 Aerial 才被拉到前台；从亮屏到进程起来这一段没有日志。
 - 默认桌面改不了：`cmd role add-role-holder`、`set-home-activity` 都报成功，解析结果仍是 `com.skyworth.launcher`。没有 `skyresource` 服务，应用详情页也没有自启动开关。
 - `filterHomeAlways` 能让主页键不先闪原桌面（代价是按住音量只走一格），和唤醒时的闪无关；`guard_off_in_standby` 开着也没改善（唤醒仍闪约 3.7 秒）。
-- 没修，等从按电源键之前开始的唤醒日志。
+- 2026-12-31 报告人的唤醒日志：唤醒后 0.7 秒，system_server 里的 `RMS`（`Start service with STANDBY_RESUME`）打印 `Deny package app.orchard.tv bootup with preference setting`，随即强停 Aerial（同时被拒的还有云视听极光、START 云游戏）。之后通知监听约 0.4 秒复活进程，守护等 1.5 秒确认原桌面在前才拉回，`MainActivity` 约 1 秒，合计 4.8 秒。
+- 「preference setting」说明有一份允许自启动的设置。报告人之前说应用详情页没有自启动开关，已请他在电视管家 / 应用启动管理里找；找到并放行后待机唤醒应该不再被强停（没有人验证）。Aerial 这边不缩短那 1.5 秒：它用来认出 HDMI 设备唤醒时的切换。
+- 界面层只有 1920×1080 一个模式，`ro.vendor.sky.4k=1`，不是 4K 界面。
 
 ## 7AA49_P3DGT（T963，安卓 9，#2137 #2161）开机停在原桌面
 
 报告人 2.37 上主页键已稳定，开机仍要按一次主页键。#2161 的日志是升级前那次开机（2026-12-27 20:22）：原桌面开机后 25.4 秒到前台，Aerial 自己约 0.4 秒后发起启动，28.4 秒到前台，没有 `Boot Denial`。升级后的开机还没有日志；「应用启动管理」有没有用也还不知道。
+
+## 3A233_P3F（酷开 43P3F，安卓 14，#2163，2.36）
+
+关机重启后回到原桌面。报告人的 Agent 查到固件开机时把 `persist.service.homepage.pkg/.cls` 写回 `com.tianci.movieplatform` / `com.coocaa.homepage.vast.HomePageActivity`；App 写不了这组属性，报告人用电脑上的脚本在开机后改回来。还没有开机后的诊断，不知道守护为什么没接管。
+
+## 5S21（50K2、7626K2，`sky638_5s21`，MStar monet，安卓 5.1.1，1 GB，PR #2171）：信号源
+
+- `TvInputManager` 没有输入，也没有 `com.skyworth.tv`、`com.mstar.tvsetting` 这类能打开某个口的页面。`com.mstar.android.tv.TvCommonManager` 不要权限就能读、能切（`setInputSource`）。
+- `getSourceList()` 不可靠：从来不含 HDMI / HDMI2（插没插东西都一样），反而有这台没有的 VGA；`GetInputSourceStatus()` 全是 false。真实的口是按信号源键出来的原生面板核对的：HDMI1、HDMI2/MHL、视频、模拟电视、地面数字，写在 `devices.json` 的 `mstarPorts`。
+- 切换以后 Aerial 自己的窗口还盖着画面；`moveTaskToBack` 没用（Aerial 是默认桌面，马上又被拉起来）。要打开 `com.tianci.tv/.SkyLauncher`，它在前台时显示当前信号源。
+- 顺序要先切换再打开：反过来时 Aerial 退到后台可能先被回收，切换就丢了。
+- 作者在电视上逐个打开验证的是 PR 里的写法；合入时改了入口位置和端口清单的来源（`system/MstarSources.kt`），改完还没有在这台上复测。

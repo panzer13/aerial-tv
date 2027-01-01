@@ -2,6 +2,87 @@
 
 写给接手 Aerial 的人或 AI。先读这份，再读 [ARCHITECTURE.md](ARCHITECTURE.md) 和 [devices/](devices/)。
 
+## 现状（2027-01-01 2.41 发版）
+
+- **2.41（versionCode 205），2027-01-01 发布**（[v2.41](https://github.com/pengchujin/aerial-tv/releases/tag/v2.41)，tag 在 46ea84ca）：下面一节的改动，**不含** 5336cde2（Cultraview 信号源 #2197 #2166，等下一版）。发布的就是在两台电视上测过的那几个包，下载回来 MD5 一致。Lite 没变，附的是 1.59（61）。早上定时任务里发版那一步被 auto mode 拦下，户主当天同意后才发的。
+- 官网已部署：两个域名的 version.txt 是 v2.41，notes.json 第一条是 2.41，三个 APK 的 MD5 和 Release 一致，`/diag/` 的两个诊断包还在。
+- #2195 #2199 #2200 #2184 #2187 贴了发布链接（`local/triage/release-2.41-posts.py`），留着等确认。
+- #2199 的粉屏：录像 2.99 秒处有一帧整屏粉色、带山的图，紧接着黑、闪回桌面、再进 Dream。推测是启动系统 Dream 的页面（Somnambulator）带出来的，没有证实；2.41 在图片壁纸 + 照片屏保时不再走这一步。
+- 当天新开、还没处理：#2202（华为智慧屏 THAL-570）、#2203（红米 86 待机唤醒先出原桌面）。
+
+## 现状（2027-01-01 巡检，已随 2.41 发布）
+
+- **下次编译 versionCode ≥ 206，Lite ≥ 62**（Lite 的 `SystemIntents.kt` 改过，还没加版本号）。
+- 全量巡检（335 issue、75 PR，没有新 PR）：归类在 `local/triage/2027-01-01-full.md`，回复 `replies-2027-01-01.py`（19 条，`posted-2027-01-01.txt`）。关 6 个：#2182（用户确认）、#2190 #2196（固件限制）、#2191（并到 #2194）、#2198（实测记录）、#2201（安装其他 App，和原则冲突）。
+- **改动**：
+  - **#2195 儿童模式锁定时电视自带屏保被拉回**（e1a3c235）：小米的屏保是 activity，被当成 App。现在认得它和安卓 Dream，锁定时不拉回、不计时。Lite 没有「系统屏保」，不用改。
+  - **#2184「系统内置」屏保按返回没反应**（ef848c10）：组件的 App 没装、或 1.5 秒后首页还有焦点，就放 Aerial 的时钟。
+  - **#2199 图片壁纸进照片屏保先黑半秒**（d845f7b5）：不再走系统 Dream，由首页接着放。
+  - **#2187**（e90e61e5）：守护每次拉回都在 DiagLog 写盖住谁、离上次主页键多久。拉回的原因本身没找到。
+  - **#2200 海信杜比视界屏保变灰**（300a92c3）：取静帧的软解让固件退出 HDR；海信 + MStar 杜比视界解码器时，屏保期间不取（`HdrStills`）。诊断加 `key frame decoders`（#2192）。
+  - **#2197 #2166 Cultraview 信号源**（5336cde2，**在 2.41 之后**，完整版和 Lite）：`com.cultraview.setting/.SourceActivity` 排到乐视信号源 App 前面。
+- **验证**：clean 编译，签名 e089…6685，standard、guard 单测各 448 个、Lite 9 个全过，Lite lint 通过。
+  - 小米 MFTR0：#2195 锁定后手动启动、小米自己计时启动，屏保都停住；从屏保里打开设置、按确认打开的 PatchWall 详情页都被送回。这一项测的是改一句日志之前的包，其余测的是正式包：selftest 从设置 0.3 s 回 Aerial，7 个信号源截图都对，照片屏保进出正常（从航拍壁纸进入仍有约 0.7 秒暗，之前就有），待机唤醒后回到 Aerial、ADB 还在。
+  - TCL MT5879（`tcast-push.py`，截图确认焦点在「同意」，compile speed）：selftest 从浏览器 0.2 s 回 Aerial，7 个信号源截图都对，航拍和照片屏保进出正常，待机唤醒后回到 Aerial。**装完的同时 system_server 崩了一次、电视软重启**，栈里没有 Aerial，约两分钟后自己恢复，见 `tcl-mt5879-cn.md`；重启后的第一次 selftest 因此失败，重跑通过。
+  - 安卓 9 模拟器：#2184、#2199 和 2.40 对比过（进屏保的亮度 147 → 58 → 152 变成 147 → 138 → 149）；#2197 用两个同名的假 App 对比过顺序。安卓 13 Google TV 模拟器：#2195 用自己编的测试 Dream，守护、用量统计有无四种组合都停住。
+  - 杜比视界对照：小米和 TCL 放杜比视界屏保时取静帧，HDR 状态都不变，所以 #2200 只改海信。
+  - 两台 crash 里都没有 Aerial，设置前后对比只有版本号变了（测试时改过的屏保、画质、壁纸、密码、儿童模式都已改回）。
+- **没验证的**：#2200、#2184 在海信上；#2199 在 75Q9K 上（我们的 MT5879 早就不走系统 Dream，没有复现黑屏）；#2197 #2166 在真机上。
+- 文档（862f4463）：当贝 B3 Pro 的进程保护名单、飞利浦 4H823、小米电视 3S、创维 SWTV-25CN-P 唤醒时被 `RMS` 拒绝自启动、乐视 X4-55M。
+- **等回复**：#2158 #2193（找自启动设置）、#2192（`media_codecs` 列表）、#2194（具体现象）、#2188 #2189（开 ADB）。
+- 要户主定：当贝的进程保护名单（#2198）要不要做进安装脚本（先要有人确认 B3、H3S、Max1 也有这张表）；PR #2177 左右键循环。
+
+## 现状（2026-12-31 2.40 发版）
+
+- **2.40（versionCode 204）+ Aerial Lite 1.59（61），2026-12-31 发布**（[v2.40](https://github.com/pengchujin/aerial-tv/releases/tag/v2.40)，tag 在 8cd5ce30）：下面一节的全部改动。发布的就是在两台电视上测过的那三个包，下载回来 MD5 一致。定时任务里推送和发版那一步被 Claude Code 的 auto mode 拦下，户主当天同意后才发的。
+- 官网已部署：两个域名的 version.txt 是 v2.40，notes.json 第一条是 2.40，三个 APK 的 MD5 和 Release 一致，`/diag/` 的两个诊断包还在。
+- #2182 贴了发布链接，留着等确认；PR #2186、#2183 贴了链接后关闭（`local/triage/release-2.40-posts.py`）。
+- 两台现在装的都是正式包 2.40（204）。**下次发版 versionCode ≥ 205，Lite ≥ 62。**
+
+## 现状（2026-12-31 巡检，已随 2.40 发布）
+
+- 全量巡检（322 issue、77 PR）：归类在 `local/triage/2026-12-31-full.md`，回复 `replies-2026-12-31.py`（7 条，`posted-2026-12-31.txt`）。关 2 个：#2178（用户用 Jellyfin 确认 2.39 修好）、#2181（装的是 HaloTV 分支）。
+- **PR #2186（nikatose，#2182 每日一图坏图不重下）**：摘进来保留作者（b6d4a2a3、9074c716），另加 92d58e8b：测试原来用 `javax.imageio`，安卓单测编译不过，换成手写字节；临时文件用固定的 `.part` 名字，留下的在 `writeDailyIndex` 里清掉；结束标记在最后 64 字节内就算完整（必应 7 个市场 112 张实际都正好以 FFD9 结尾）；重下后去掉旧缩略图。完整版和 Lite 共用 `DailyPhotoCache.kt`。
+- **PR #2183（KirillSemichev，天气城市名按电视语言）**：摘进来保留作者（0550cae0、918862a7），没有改动。
+- 文档：README 加康佳 V563（#2180）；`tcl-ak30a5.md` 写明 `enabled=0` 是默认启用（#2185）；VIDAA「系统内置」屏保按返回没反应（#2184）；创维 8R723_A6FU 开机（#2181）。
+- **验证**（除注明外，都是正式包本身）：clean 编译，签名 e089…6685，standard、guard 单测各 446 个、Lite 9 个全过，Lite lint 通过。
+  - 安卓 9 模拟器（同一份代码、改版本号之前的包）：每日一图一张截成 2 KB、一张换成文本，2.39 和 Lite 1.58 重启后都还是坏的，新包都重新下好，留下的 `.part` 也清掉了。电视语言设成俄语，完整版输入 Batumi、Батуми 都得到「Батуми」，「东京」退回中文能查到；Lite 用正式包测，结果一样。
+  - 小米 MFTR0（31.dm，`speed-profile / install-dm`）：selftest 从设置 0.3 s 回 Aerial，7 个信号源截图都对；照片屏保进出正常，进入时黑底约 0.6 秒（之前就有）；`tv-power cycle` 待机唤醒后回到 Aerial，ADB 还在；8 张每日一图缩略图都正常。
+  - TCL MT5879（`tcast-push.py`，截图确认焦点在「同意」后才确定，compile speed）：两个 walleve 服务、守护、AerialDream 都在；selftest 从浏览器 0.3 s 回 Aerial，7 个信号源截图都对；航拍屏保进出没有黑帧；待机唤醒后回到 Aerial；8 张缩略图都正常。
+  - 两台 crash 里都没有 Aerial，设置前后对比只有版本号变了。小米亮屏 8 分钟，TCL 6 分钟，测完都已待机。
+- **没验证的**：Lite 没有在真机上测；两台电视上原来没有坏图，坏图恢复只在模拟器上测过；冷重启没测。
+- **等回复**：#2184（海信 E7K，要它自己屏保的入口）、#2180（康佳 V563 开守护时云视听小电视遥控失灵，请他对照 `neverFilterKeys`）、#2185（ak30a5 升级后主页键出选择框）、#2167（再观察几天）。
+
+## 现状（2026-12-30 2.39 发版）
+
+- **2.39（versionCode 203），2026-12-30 发布**（[v2.39](https://github.com/pengchujin/aerial-tv/releases/tag/v2.39)）：下面一节的全部改动。clean 编译，签名 e089…6685，standard、guard 单测各 440 个、Lite 9 个全过，Lite lint 通过。Aerial Lite 没改代码，Release 里附的是 2.38 那份 1.58（60），一个字节没变。
+- **安装和回归**（装的 APK 和 Release 的 MD5 一致）：
+  - 小米 MFTR0：`install-multiple -r` + 同名 31.dm（`speed-profile / install-dm`），selftest（INPUTS=1）从设置 0.3 s 回 Aerial，打开的 7 个信号源截图都对；照片屏保进出正常，进入时仍有约 0.6 秒黑底（之前就有）。
+  - TCL MT5879：`tcast-push.py` 推 guard 包，截图确认焦点在「同意」后才确定，compile speed；两个 walleve 服务、守护、AerialDream 都在；selftest 从浏览器 0.4 s 回 Aerial，7 个信号源截图都对；航拍屏保进、出都录到了，没有黑帧。
+  - 两台 crash 里都没有 Aerial，户主的设置没变。待机和重启没测。#2178 #2172 #2167 是用同一份代码的测试包测的，正式包没有重测。
+- 官网已部署：两个域名的 version.txt 是 v2.39，notes.json 第一条是 2.39，三个 APK 的 MD5 和 Release 一致，`/diag/aerial-710.apk` 还在。部署后几秒内 aerial.qust.me 还返回过旧的 standard 包，约半分钟后再查就是新的：核对 MD5 要等一会儿再下结论。
+- #2178 #2172 #2167 和 PR #2171 贴了发布链接（`local/triage/release-2.39-posts.py`），issue 留着等确认；#2175（说明文字）官网更新后关闭。
+- 两台现在装的都是正式包 2.39（203）。**下次发版 versionCode ≥ 204，Lite ≥ 61。**
+
+## 现状（2026-12-30 巡检，已随 2.39 发布）
+
+- 全量巡检（327 issue、76 PR）：归类在 `local/triage/2026-12-30-full.md`，回复 `replies-2026-12-30.py`（23 条 issue、3 条 PR，`posted-2026-12-30.txt`）。关 9 个 issue：#2159 #2160（用户确认）、#2174（占用白名单包名，和原则冲突）、#2126（VIDAA 固件限制）、#744 #884 #1555（一两个月没回）、#2021 #2056（2.33 发布 12 天没有新反馈）。
+- **自己的改动**（都已推到 main；三处都是完整版才有的代码或 Lite 本来就对，Lite 不用改）：
+  - **#2178 第一次打开 Jellyfin 约 2 秒后被拉回**（d23cdbcf）：App 用 `FLAG_ACTIVITY_TASK_ON_HOME` 打开下一页时，安卓把原桌面的任务挪上来，Aerial 的任务被 `recent-task-trimmed` 清掉，守护当成「清空后台」把 Aerial 拉到 App 前面。现在先看前台是不是 App（`appStillInFront`），是就不动。
+  - **#2172 在 App 里关机，再开机没回第一排**（c88255c0，#2154 没改全）：海信等电视按电源键先回主页再熄屏。回主页 10 秒内熄屏的按「在 App 里关机」算（`offFromApp`）。代价：自己按主页键退出后 10 秒内关电视，也会回第一排。
+  - **#2167 keep_adb 自己关掉**（90a17236）：Aerial 首页已在前台 3 秒以上时，ADB 被关不算户主关的，照样写回。
+- **PR #2171**（lingion，酷开 5S21 信号源）：摘进 main（5ecd7c2b 保留作者），另加 fcf58c1b：只在有 `com.tianci.tv/.SkyLauncher` 时用、排在所有来源最后、端口清单改成 `devices.json` 的 `mstarPorts`、切换和打开放在一个后台线程。没要它的 workflow 文件和多出来的磁贴。PR 已关。
+- 没合：#2177（左右键跨行循环，和 #522 一样是交互改动）、#2179（首页时钟固定不动），等功能轮次，户主定。
+- 文档（a1f66220）：MFTP0 不再叫「低内存机型」（#2175）；VIDAA 改回属性的触发条件是打开海信自己的桌面，不是更新（#2126）；`mstarPorts` 写进 adapt.md；README 加 5S21、1AA49_V58FP；创维笔记加 1AA49_V58FP、3A233_P3F、5S21。官网已随 2.39 更新。
+- **验证**：三个 release 包编译通过，签名 e089…，standard、guard 单测各 440 个、Lite 9 个全过，Lite lint 通过。
+  - 小米 MFTR0（同版本号 202 的测试包 + 同名 31.dm，`speed-profile / install-dm`）：#2178 用仿真 App（和 Jellyfin 同样的标志，再多开一个任务才触发清理）对比，2.38 两次都被拉回，新包两次都留在 App；移除 Aerial 的任务、露出原桌面时照样拉回。selftest 从设置 0.4 s 回 Aerial，信号源打开 7 个。照片屏保进出正常，进入时黑底 0.7 秒，装回 2.38 录的是 0.6 秒，不是这轮带来的。
+  - TCL MT5879（`tcast-push.py`，截图确认焦点在「同意」后才确定，compile speed）：两个 walleve 服务、守护、AerialDream 都在；selftest 从浏览器 0.4 s 回 Aerial，7 个信号源。航拍屏保进入没有黑帧，录屏在退出前就到时间了，退出只看了日志。
+  - 安卓 13 Google TV 模拟器：#2172、#2167 新旧包对比，确认改好；停在设置页时关 ADB 仍不写回。
+  - #2162 小米授权弹窗：MFTR0 安卓 14 上守护开着，弹窗马上盖在 Aerial 上，没复现。
+  - 两台 crash 里都没有 Aerial，测完户主的设置没变，仿真 App 已卸载。
+- **没在真机上验证的**：#2172 用遥控器电源键、#2167 在 ASTP0 上待机唤醒、#2178 用 Jellyfin 本身、5S21 上合入后的写法（作者测的是 PR 原来的写法）。待机和重启没测。
+- **等回复**：#2176 当贝 X9 Pro 重启后主页键出当贝桌面（要问题还在时的守护状态）；#2169 #2163 酷开（试「应用启动管理」）；#2166 乐视 Hi3751V560（要信号源面板的 activity）；#2162；#2132（报告人在做关守护对照）；#2170。
+
 ## 现状（2026-12-28 2.38 发版）
 
 - **2.38（versionCode 202）+ Aerial Lite 1.58（60），2026-12-28 发布**（[v2.38](https://github.com/pengchujin/aerial-tv/releases/tag/v2.38)）：下面一节的全部改动。clean 编译，三个包签名 e089…6685，standard、guard 单测各 432 个、Lite 9 个全过，Lite lint 通过。
@@ -1177,7 +1258,7 @@ adb -s $XIAOMI_TV:5555 shell "dumpsys package dexopt | grep -A2 'app.orchard.tv\
    gh release create vX.Y /tmp/aerial-standard.apk /tmp/aerial-guard.apk /tmp/aerial-lite.apk --title "Aerial X.Y" --notes "..."
    ```
    1.59 起附上 Lite：`./gradlew :lite:assembleRelease`（不要带 `-Pnohome`）后 `cp lite/build/outputs/apk/release/lite-release.apk /tmp/aerial-lite.apk`。Lite 的 versionCode 独立，改了 Lite 才加 1。
-4. 运行 `tools/deploy-site.sh`（在 main 上、`tools/` 已提交）。国内访问 GitHub 慢或打不开，所以官网自己放一份最新 Release 的 APK 和安装脚本：脚本把 Release 的两个 APK 下载到 `site/download/`，把 `tools/get.sh` 复制成 `site/install.sh`，把 `install.sh`、`restore.sh`、`tcast-push.py` 复制到 `site/tools/`，再部署官网；图标库的图从 `local/dangbei-icons/icons` 生成到 `site/icons/`，没有 `local/` 时脚本拒绝部署。这些副本不进版本库（见 `.gitignore`）。**每次发版都要跑一次**，否则官网上的 APK 还是旧版。`get.sh`、`install.sh` 先从官网下载，失败再从 GitHub 下载。
+4. 运行 `tools/deploy-site.sh`（在 main 上、`tools/` 已提交）。在 worktree 里部署时，先把主目录的 `site/diag/` 复制过来（不进版本库），否则官网上的诊断包会被删掉。国内访问 GitHub 慢或打不开，所以官网自己放一份最新 Release 的 APK 和安装脚本：脚本把 Release 的两个 APK 下载到 `site/download/`，把 `tools/get.sh` 复制成 `site/install.sh`，把 `install.sh`、`restore.sh`、`tcast-push.py` 复制到 `site/tools/`，再部署官网；图标库的图从 `local/dangbei-icons/icons` 生成到 `site/icons/`，没有 `local/` 时脚本拒绝部署。这些副本不进版本库（见 `.gitignore`）。**每次发版都要跑一次**，否则官网上的 APK 还是旧版。`get.sh`、`install.sh` 先从官网下载，失败再从 GitHub 下载。
 5. 官网 `site/` 有中文（`index.html`）和英文（`en/index.html`）两页，共用 `style.css` 和 `app.js`（页面里的 `window.T` 放各自的文案和 Agent 提示词）。页面开头的小脚本按浏览器语言跳转，用户点过语言切换后以用户的选择为准（`localStorage` 的 `aerial-lang`）。改文案时两页都要改，README 也一样（`README.md` 中文、`README.en.md` 英文）。改了 `style.css` 或 `app.js` 要把页面里引用的 `?v=` 加 1。官网是 Cloudflare Worker 静态资源（配置见 `wrangler.jsonc`），绑定在 https://aerial.qust.me 和 https://tv.qust.me。改完官网也用 `tools/deploy-site.sh` 部署（直接 `npx wrangler@4 deploy` 会把官网上的 APK 和脚本删掉）。`site/_headers` 让图片在浏览器里缓存 7 天，所以替换截图时要把 `index.html` 里图片地址的 `?v=` 加 1，否则用户看到的还是旧图。`site/_redirects` 把旧地址 `/download/standard`、`/download/guard` 跳转到 `site/download/` 里的 APK。`site/agent.md`（中文）和 `site/en/agent.md`（英文）是给 Agent 看的安装说明，官网和 README 的 Agent 提示词只让 Agent 去读它；里面的 Windows 逐条步骤照抄了 `tools/install.sh` 和 `tools/restore.sh`，改这两个脚本时要一起改。
 
 ## 调试技巧
